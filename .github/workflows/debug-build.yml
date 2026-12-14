@@ -5,8 +5,10 @@ name: Debug build
 # (through Obtainium, say) and tried before its pull request goes upstream.
 #
 # The debug app is `is.schmitzkr.grimreader.debug` and installs alongside
-# the official one. Its version is 0.0.0-dev.N, which the in-app update
-# checker treats as a dev build, so it never offers the upstream release.
+# the official one. Its version is 0.0.0-dev.N-<feature>-debug, the
+# feature being the branch name without its feat/ or fix/ prefix, so the
+# phone shows what a build is for; the in-app update checker treats any
+# 0.0.0 version as a dev build and never offers the upstream release.
 # Every build is signed with one fixed debug key from the
 # DEBUG_KEYSTORE_BASE64 secret: a fresh key per run would make Android
 # refuse each update.
@@ -60,13 +62,18 @@ jobs:
       - name: Stamp version
         env:
           RUN_NUMBER: ${{ github.run_number }}
+          BRANCH: ${{ inputs.branch }}
         run: |
           set -euo pipefail
+          # feat/comic-webtoon-mode -> comic-webtoon-mode: lowercase, [a-z0-9-] only, at most 40 characters.
+          FEATURE="$(printf '%s' "${BRANCH#*/}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\+/-/g; s/^-//; s/-$//' | cut -c1-40 | sed 's/-$//')"
+          [ -n "$FEATURE" ] || FEATURE=build
+          VERSION="0.0.0-dev.$RUN_NUMBER-$FEATURE"
           sed -i "s/versionCode = [0-9]*/versionCode = $RUN_NUMBER/" app/build.gradle.kts
-          sed -i "s/versionName = \"[^\"]*\"/versionName = \"0.0.0-dev.$RUN_NUMBER\"/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"$VERSION\"/" app/build.gradle.kts
           grep -n "versionCode\|versionName" app/build.gradle.kts
           # The debug build type appends -debug; the tag matches the installed versionName exactly.
-          echo "TAG=0.0.0-dev.$RUN_NUMBER-debug" >> "$GITHUB_ENV"
+          echo "TAG=$VERSION-debug" >> "$GITHUB_ENV"
 
       - name: Build debug APK
         run: |
