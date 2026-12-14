@@ -1,0 +1,89 @@
+name: Debug build
+
+# Fork-only, never proposed upstream: builds a debug APK of any branch and
+# publishes it as a prerelease, so a branch can be installed on a phone
+# (through Obtainium, say) and tried before its pull request goes upstream.
+#
+# The debug app is `is.schmitzkr.grimreader.debug` and installs alongside
+# the official one. Its version is 0.0.0-dev.N, which the in-app update
+# checker treats as a dev build, so it never offers the upstream release.
+# Every build is signed with one fixed debug key from the
+# DEBUG_KEYSTORE_BASE64 secret: a fresh key per run would make Android
+# refuse each update.
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build"
+        required: true
+        type: string
+
+concurrency:
+  group: debug-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  debug:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.branch }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
+
+      - name: Debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::DEBUG_KEYSTORE_BASE64 is not set; without a fixed key each build would refuse to install over the last."
+            exit 1
+          fi
+          mkdir -p "$HOME/.android"
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/debug.keystore"
+
+      - name: Stamp version
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          sed -i "s/versionCode = [0-9]*/versionCode = $RUN_NUMBER/" app/build.gradle.kts
+          sed -i "s/versionName = \"[^\"]*\"/versionName = \"0.0.0-dev.$RUN_NUMBER\"/" app/build.gradle.kts
+          grep -n "versionCode\|versionName" app/build.gradle.kts
+          # The debug build type appends -debug; the tag matches the installed versionName exactly.
+          echo "TAG=0.0.0-dev.$RUN_NUMBER-debug" >> "$GITHUB_ENV"
+
+      - name: Build debug APK
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk grimreader-debug.apk
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          gh release create "$TAG" grimreader-debug.apk --prerelease --target "$SHA" \
+            --title "$TAG ($BRANCH)" \
+            --notes "Debug build of \`$BRANCH\` at $SHA. Installs alongside the official app."
+          # Keep the five newest debug prereleases.
+          gh release list --limit 100 --json tagName,isPrerelease,createdAt \
+            -q '[.[] | select(.isPrerelease and (.tagName | startswith("0.0.0-dev.")))] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag
