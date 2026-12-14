@@ -129,6 +129,10 @@ class Settings internal constructor(private val context: Context, private val ci
     suspend fun readerNight(): Boolean = store.data.first()[READER_NIGHT] ?: false
     suspend fun setReaderNight(on: Boolean) = store.edit { it[READER_NIGHT] = on }
 
+    /** Cut the plain white or black border off comic pages; a reading preference, so one for every comic. */
+    suspend fun comicTrimMargins(): Boolean = store.data.first()[COMIC_TRIM_MARGINS] ?: false
+    suspend fun setComicTrimMargins(on: Boolean) = store.edit { it[COMIC_TRIM_MARGINS] = on }
+
     suspend fun speedFor(bookId: Long): Float = store.data.first().let { p ->
         (p[doublePreferencesKey("speed_$bookId")] ?: p[DEFAULT_SPEED] ?: 1.0).toFloat()
     }
@@ -224,6 +228,7 @@ class Settings internal constructor(private val context: Context, private val ci
         val LAST_UPDATE_CHECK = longPreferencesKey("last_update_check")
         val RECENT_SEARCHES = stringPreferencesKey("recent_searches")
         val READER_NIGHT = booleanPreferencesKey("reader_night")
+        val COMIC_TRIM_MARGINS = booleanPreferencesKey("comic_trim_margins")
         val EPUB_THEME = stringPreferencesKey("epub_theme")
         val EPUB_FONT_PCT = intPreferencesKey("epub_font_pct")
         val EPUB_FONT = stringPreferencesKey("epub_font")

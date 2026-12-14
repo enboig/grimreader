@@ -29,6 +29,8 @@ import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.rounded.FormatTextdirectionLToR
 import androidx.compose.material.icons.rounded.FormatTextdirectionRToL
+import androidx.compose.material.icons.rounded.Crop
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +76,9 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import coil3.request.transformations
 import com.schmitzkr.grimreader.core.model.Book
 import com.schmitzkr.grimreader.core.model.PageFormat
 import android.net.Uri
@@ -110,6 +115,8 @@ data class ReaderUiState(
     val initialIndex: Int = 0,
     val index: Int = 0,
     val rtl: Boolean = false,
+    /** Comics only: cut each page's plain border away so the art fills more of the screen. */
+    val trimMargins: Boolean = false,
     val night: Boolean = false,
     val exiting: Boolean = false,
     val syncError: String? = null,
@@ -164,6 +171,7 @@ class PageReaderViewModel @Inject constructor(
             bookFileId = book.fileIdFor(format)
             val rtl = if (format == PageFormat.CBX) settings.comicRtl(bookId) else false
             val night = settings.readerNight()
+            val trimMargins = format == PageFormat.CBX && settings.comicTrimMargins()
             val source = when (format) {
                 PageFormat.CBX -> {
                     val localPages = local?.let { downloads.localPages(bookId) }
@@ -190,7 +198,7 @@ class PageReaderViewModel @Inject constructor(
                 onError = { e -> state.update { it.copy(syncError = friendlyError(e)) } },
             )
             state.update {
-                it.copy(loading = false, title = book.title, source = source, initialIndex = initial, index = initial, rtl = rtl, night = night)
+                it.copy(loading = false, title = book.title, source = source, initialIndex = initial, index = initial, rtl = rtl, trimMargins = trimMargins, night = night)
             }
             foreground()
         }.onFailure { e -> state.update { it.copy(loading = false, error = friendlyError(e)) } }
@@ -231,6 +239,12 @@ class PageReaderViewModel @Inject constructor(
         val rtl = !state.value.rtl
         state.update { it.copy(rtl = rtl) }
         settings.setComicRtl(bookId, rtl)
+    }
+
+    fun toggleTrimMargins() = viewModelScope.launch {
+        val on = !state.value.trimMargins
+        state.update { it.copy(trimMargins = on) }
+        settings.setComicTrimMargins(on)
     }
 
     fun toggleNight() = viewModelScope.launch {
@@ -376,12 +390,7 @@ fun PageReaderScreen(
                         current = pager.currentPage == index,
                     ) {
                         when (source) {
-                            is PageSource.Comic -> AsyncImage(
-                                model = source.urls[index],
-                                contentDescription = "Page ${index + 1}",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            is PageSource.Comic -> ComicPage(source.urls[index], index, state.trimMargins)
                             is PageSource.Pdf -> PdfPage(source.pages, index, night = state.night)
                         }
                     }
@@ -393,6 +402,9 @@ fun PageReaderScreen(
             ReaderBar(Modifier.fillMaxWidth().statusBarsPadding().padding(top = 8.dp)) {
                 IconButton(onClick = exit) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
                 Text(state.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (format == PageFormat.CBX) IconButton(onClick = vm::toggleTrimMargins) {
+                    Icon(if (state.trimMargins) Icons.Rounded.Crop else Icons.Rounded.CropFree, "Trim margins")
+                }
                 if (format == PageFormat.CBX) IconButton(onClick = vm::toggleRtl) {
                     Icon(if (state.rtl) Icons.Rounded.FormatTextdirectionRToL else Icons.Rounded.FormatTextdirectionLToR, "Reading direction")
                 }
@@ -475,6 +487,25 @@ private val invert = ColorFilter.colorMatrix(
 private val PREVIEW_WIDTH = 84.dp
 private val PREVIEW_HEIGHT = 120.dp
 private val PREVIEW_GAP = 12.dp
+
+/**
+ * One comic page, fitted to the screen. With [trim] its plain border is cut
+ * away as it decodes (see [MarginTrim]); the trimmed page is cached under its
+ * own key, so switching back and forth costs one pass per page.
+ */
+@Composable
+private fun ComicPage(url: String, index: Int, trim: Boolean) {
+    val context = LocalPlatformContext.current
+    val model: Any = remember(url, trim) {
+        if (!trim) url else ImageRequest.Builder(context).data(url).transformations(TrimMarginsTransformation).build()
+    }
+    AsyncImage(
+        model = model,
+        contentDescription = "Page ${index + 1}",
+        contentScale = ContentScale.Fit,
+        modifier = Modifier.fillMaxSize(),
+    )
+}
 
 /** A small, cheap render of one page for the drag-to-scrub preview bubble. */
 @Composable
