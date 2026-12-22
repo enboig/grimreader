@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -29,10 +30,10 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,16 +56,23 @@ import com.schmitzkr.grimreader.core.model.MagicShelf
 import com.schmitzkr.grimreader.core.model.Series
 import com.schmitzkr.grimreader.core.model.Shelf
 import com.schmitzkr.grimreader.data.BooksRepository
+import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.NetworkMonitor
 import com.schmitzkr.grimreader.ui.components.BookGrid
 import com.schmitzkr.grimreader.ui.components.EmptyState
 import com.schmitzkr.grimreader.ui.components.ErrorState
 import com.schmitzkr.grimreader.ui.components.LoadingState
+import com.schmitzkr.grimreader.ui.components.RefreshableContent
 import com.schmitzkr.grimreader.ui.components.SectionLabel
 import com.schmitzkr.grimreader.ui.friendlyError
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -83,24 +91,54 @@ data class BrowseData(
 )
 
 @HiltViewModel
-class BrowseViewModel @Inject constructor(private val books: BooksRepository) : ViewModel() {
+class BrowseViewModel @Inject constructor(
+    private val books: BooksRepository,
+    downloads: DownloadManager,
+    private val network: NetworkMonitor,
+) : ViewModel() {
     val state = MutableStateFlow<Loaded<BrowseData>>(Loaded.Loading)
+    val hasDownloads = downloads.state
+        .map { m -> m.values.any { it.isDone } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), downloads.downloadedIds().isNotEmpty())
 
-    init { load() }
+    /** Set when a book was read or marked since the lists were loaded, which changes the order and counts. */
+    private var stale = false
+
+    init {
+        load()
+        viewModelScope.launch { books.progressChanged.collect { stale = true } }
+        viewModelScope.launch {
+            network.networkChanged.collect {
+                if (state.value is Loaded.Error) load(explicitRetry = true)
+            }
+        }
+    }
 
     fun coverUrl(bookId: Long, audiobook: Boolean) = books.coverUrl(bookId, audiobook)
     fun photoUrl(author: Author) = books.authorPhotoUrl(author.id)
 
-    /** Pull-to-refresh: keep the lists on screen and reload them in place. */
-    fun refresh() {
-        val current = state.value as? Loaded.Ready ?: return load()
-        state.value = current.copy(refreshing = true)
-        load(keepCurrent = current)
+    /** Back on screen after some reading: catch up in place. */
+    fun refreshIfStale() {
+        val current = state.value as? Loaded.Ready ?: return
+        if (stale) load(keepCurrent = current)
     }
 
-    fun load(keepCurrent: Loaded.Ready<BrowseData>? = null) {
+    /** Pull-to-refresh: keep the lists on screen and reload them in place. */
+    fun refresh() {
+        val current = state.value as? Loaded.Ready ?: return load(explicitRetry = true)
+        state.value = current.copy(refreshing = true)
+        load(keepCurrent = current, explicitRetry = true)
+    }
+
+    fun load(keepCurrent: Loaded.Ready<BrowseData>? = null, explicitRetry: Boolean = false) {
         viewModelScope.launch {
+            if (explicitRetry) books.resetBackoff()
+            if (!network.isOnline.value && keepCurrent == null) {
+                state.value = Loaded.Error("No internet connection.")
+                return@launch
+            }
             if (keepCurrent == null) state.value = Loaded.Loading
+            stale = false
             runCatching {
                 coroutineScope {
                     val series = async { books.series() }
@@ -110,7 +148,10 @@ class BrowseViewModel @Inject constructor(private val books: BooksRepository) : 
                     BrowseData(series.await(), authors.await(), shelves.await(), magic.await())
                 }
             }.onSuccess { state.value = Loaded.Ready(it) }
-                .onFailure { state.value = keepCurrent?.copy(refreshing = false) ?: Loaded.Error(friendlyError(it)) }
+                .onFailure {
+                    stale = true
+                    state.value = keepCurrent?.copy(refreshing = false) ?: Loaded.Error(friendlyError(it))
+                }
         }
     }
 }
@@ -125,15 +166,18 @@ fun BrowseScreen(
     onOpenAuthor: (Long) -> Unit,
     onOpenShelf: (Long) -> Unit,
     onOpenMagicShelf: (Long) -> Unit,
+    onOpenDownloads: () -> Unit = {},
     vm: BrowseViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val hasDownloads by vm.hasDownloads.collectAsStateWithLifecycle()
     var section by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) { vm.refreshIfStale() }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Text("THE STACKS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("Browse", style = MaterialTheme.typography.headlineMedium)
+            Text("Browse", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.screenTitle())
         }
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             sections.forEachIndexed { i, label ->
@@ -147,8 +191,13 @@ fun BrowseScreen(
         }
         when (val s = state) {
             Loaded.Loading -> LoadingState()
-            is Loaded.Error -> ErrorState(s.message, onRetry = { vm.load() })
-            is Loaded.Ready -> PullToRefreshBox(isRefreshing = s.refreshing, onRefresh = vm::refresh) {
+            is Loaded.Error -> ErrorState(
+                s.message,
+                onRetry = { vm.load(explicitRetry = true) },
+                secondaryLabel = if (hasDownloads) "View downloads" else null,
+                onSecondary = if (hasDownloads) onOpenDownloads else null,
+            )
+            is Loaded.Ready -> RefreshableContent(isRefreshing = s.refreshing, onRefresh = vm::refresh) {
                 when (section) {
                     0 -> SeriesList(s.value.series, vm::coverUrl, onOpenSeries)
                     1 -> AuthorsList(s.value.authors, vm::photoUrl, onOpenAuthor)
@@ -162,7 +211,10 @@ fun BrowseScreen(
 @Composable
 private fun SeriesList(series: List<Series>, coverUrl: (Long, Boolean) -> String, onOpen: (String) -> Unit) {
     if (series.isEmpty()) return EmptyState("No series yet.", art = true)
-    LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 160.dp)) {
+    val list = rememberLazyListState()
+    // The list would follow the series that was on top when another moves above it, hiding the one just read.
+    SideEffect { if (!list.canScrollBackward) list.requestScrollToItem(0) }
+    LazyColumn(state = list, contentPadding = PaddingValues(top = 8.dp, bottom = 160.dp)) {
         items(series, key = { it.seriesName }) { s ->
             val cover = s.coverBooks.firstOrNull()
             ListItem(
@@ -314,6 +366,7 @@ fun TitledBookList(
     onBack: () -> Unit,
     onOpenBook: (Long) -> Unit,
     vm: BookListViewModel,
+    showSubtitles: Boolean = false,
     start: (BookListViewModel) -> Unit,
 ) {
     LaunchedEffect(title) { start(vm) }
@@ -323,7 +376,7 @@ fun TitledBookList(
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
             Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.headlineMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(title, style = MaterialTheme.typography.headlineMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.screenTitle())
                 (subtitle ?: heading)?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
@@ -332,12 +385,13 @@ fun TitledBookList(
         when (val s = state) {
             Loaded.Loading -> LoadingState()
             is Loaded.Error -> ErrorState(s.message, onRetry = { start(vm) })
-            is Loaded.Ready -> PullToRefreshBox(isRefreshing = s.refreshing, onRefresh = vm::refresh) {
+            is Loaded.Ready -> RefreshableContent(isRefreshing = s.refreshing, onRefresh = vm::refresh) {
                 if (s.value.isEmpty()) EmptyState("Nothing here.") else BookGrid(
                     books = s.value,
                     coverUrl = vm::coverUrl,
                     onOpen = onOpenBook,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 160.dp),
+                    showSubtitles = showSubtitles,
                 )
             }
         }

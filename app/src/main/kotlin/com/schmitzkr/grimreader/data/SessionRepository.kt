@@ -38,6 +38,7 @@ class SessionRepository @Inject constructor(
     private val clients: ClientHolder,
     private val settings: Settings,
     private val auth: AuthRepository,
+    private val network: NetworkMonitor,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val active = ConcurrentHashMap<SessionKind, ActiveSession>()
@@ -47,6 +48,7 @@ class SessionRepository @Inject constructor(
     /** Called once from the Application. */
     fun start() {
         scope.launch { auth.currentUser.filterNotNull().collect { retryPending() } }
+        scope.launch { network.networkChanged.collect { if (auth.state.value is AppState.SignedIn) retryPending() } }
     }
 
     fun begin(kind: SessionKind, bookId: Long, bookType: String, progress: Double, location: String?) {
@@ -70,6 +72,10 @@ class SessionRepository @Inject constructor(
         // session would sit queued for the next account.
         if (auth.state.value !is AppState.SignedIn) return
         scope.launch {
+            if (!network.isOnline.value) {
+                enqueue(session)
+                return@launch
+            }
             when (post(session)) {
                 SaveOutcome.ACCEPTED -> retryPending()
                 SaveOutcome.RETRY -> enqueue(session)
@@ -87,7 +93,7 @@ class SessionRepository @Inject constructor(
     /** Posts one session; a transport failure counts as a retry, never as an answer. */
     private suspend fun post(session: ReadingSession): SaveOutcome = try {
         val body = json.encodeToJsonElement(ReadingSession.serializer(), session).jsonObject
-        saveOutcome(clients.current().api.createReadingSession(body).code()).also {
+        saveOutcome(clients.current().api.createReadingSession(body)).also {
             if (it == SaveOutcome.REJECTED) Log.w(TAG, "Session for book ${session.bookId} refused by the server, dropped")
         }
     } catch (e: CancellationException) {
@@ -106,7 +112,7 @@ class SessionRepository @Inject constructor(
     suspend fun retryPending() = retryLock.withLock {
         val pending = readPending()
         if (pending.isEmpty()) return@withLock
-        if (!clients.isConfigured) return@withLock
+        if (!clients.isConfigured || !network.isOnline.value) return@withLock
         val stillPending = pending.filter { post(it) == SaveOutcome.RETRY }
         writePending(stillPending)
     }

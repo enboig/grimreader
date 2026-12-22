@@ -53,9 +53,12 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,7 +69,6 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -82,6 +84,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -96,7 +99,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -105,28 +108,43 @@ import androidx.lifecycle.viewModelScope
 import androidx.webkit.WebViewAssetLoader
 import com.schmitzkr.grimreader.BuildConfig
 import com.schmitzkr.grimreader.core.fb2.Fb2ToEpub
+import com.schmitzkr.grimreader.core.kindle.KindleBookException
+import com.schmitzkr.grimreader.core.kindle.KindleToEpub
 import com.schmitzkr.grimreader.core.model.Bookmark
 import com.schmitzkr.grimreader.core.model.EpubProgress
+import com.schmitzkr.grimreader.core.model.Highlight
 import com.schmitzkr.grimreader.data.BooksRepository
 import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.NetworkMonitor
+import com.schmitzkr.grimreader.data.ProgressLoad
+import com.schmitzkr.grimreader.data.ProgressSyncGate
+import com.schmitzkr.grimreader.data.RemoteProgress
+import com.schmitzkr.grimreader.data.RemoteResolution
 import com.schmitzkr.grimreader.data.SessionKind
 import com.schmitzkr.grimreader.data.SessionRepository
 import com.schmitzkr.grimreader.data.Settings
 import com.schmitzkr.grimreader.ui.components.EmptyState
 import com.schmitzkr.grimreader.ui.components.ErrorState
 import com.schmitzkr.grimreader.ui.components.LoadingState
+import com.schmitzkr.grimreader.ui.components.MessageSnackbar
+import com.schmitzkr.grimreader.ui.components.ReaderLoadingIndicator
 import com.schmitzkr.grimreader.ui.friendlyError
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import javax.inject.Inject
@@ -134,8 +152,14 @@ import javax.inject.Inject
 @Serializable
 data class TocEntry(val label: String = "", val href: String = "", val depth: Int = 0)
 
+/** Text selected in the page, as a CFI range. */
+data class TextSelection(val cfi: String, val text: String)
+
 private val READER_FOOTER_HEIGHT = 22.dp
 private const val CHROME_AUTO_HIDE_MS = 4_000L
+
+/** Screens narrower than this (dp) fold Highlights and Display into the top bar's menu. */
+private const val COMPACT_BAR_WIDTH_DP = 400
 
 data class EpubUiState(
     val loading: Boolean = true,
@@ -144,6 +168,8 @@ data class EpubUiState(
     /** The book's URL on the asset loader's origin, once downloaded. */
     val fileUrl: String? = null,
     val initialCfi: String? = null,
+    /** Where to open when there is no CFI: the server's chapter and percentages, from a Kobo for one. */
+    val place: EpubProgress? = null,
     val cfi: String? = null,
     val percentage: Double = 0.0,
     val chapter: String = "",
@@ -159,6 +185,16 @@ data class EpubUiState(
     /** Line height as a percentage of the font size; 100 is the book's own. */
     val linePct: Int = 100,
     val bookmarks: List<Bookmark> = emptyList(),
+    /** Off for FB2: its positions belong to the EPUB converted here, not to the server's file. */
+    val canHighlight: Boolean = false,
+    val highlights: List<Highlight> = emptyList(),
+    val selection: TextSelection? = null,
+    /** The highlight whose dialog is open. */
+    val openHighlightId: Long? = null,
+    /** Selected text waiting for a note: saved as a highlight only when the note is saved. */
+    val noteDraft: TextSelection? = null,
+    val highlightBusy: Boolean = false,
+    val highlightError: String? = null,
     val exiting: Boolean = false,
     val syncError: String? = null,
 )
@@ -176,6 +212,7 @@ class EpubReaderViewModel @Inject constructor(
     val volumeKeys: VolumeKeyPager,
     private val sessions: SessionRepository,
     private val downloads: DownloadManager,
+    private val network: NetworkMonitor,
     private val context: Context,
 ) : ViewModel() {
     val state = MutableStateFlow(EpubUiState())
@@ -185,6 +222,8 @@ class EpubReaderViewModel @Inject constructor(
     private var bookId = -1L
     private var bookFileId: Long? = null
     private var saver: DebouncedSaver<EpubProgress>? = null
+    private var syncGate = ProgressSyncGate<EpubProgress>()
+    private var remoteProgressJob: Job? = null
     private val json = Json { ignoreUnknownKeys = true }
 
     private var requestedFileId: Long? = null
@@ -202,25 +241,33 @@ class EpubReaderViewModel @Inject constructor(
     private suspend fun load(defaultTheme: String) {
         state.update { it.copy(loading = true, error = null) }
         runCatching {
-            // A downloaded copy is used whenever it is the file asked for; the book itself opens from its record offline.
-            val local = downloads.record(bookId)?.takeIf { (it.kind == "EPUB" || it.kind == "FB2") && (requestedFileId == null || requestedFileId == it.fileId) }
-            val book = runCatching { books.book(bookId) }.getOrElse { downloads.record(bookId)?.book ?: throw it }
+            downloads.awaitReady()
+            // A downloaded copy opens straight from disk without waiting on the server.
+            val local = downloads.record(bookId)?.takeIf { it.kind in OPENS_HERE && (requestedFileId == null || requestedFileId == it.fileId) }
+            val book = local?.book ?: runCatching { books.book(bookId) }.getOrElse { downloads.record(bookId)?.book ?: throw it }
             val chosen = requestedFileId?.let { id -> book.files.firstOrNull { it.id == id } }
             bookFileId = chosen?.id ?: local?.fileId ?: book.ebookFileId
-            val isFb2 = local?.kind == "FB2" ||
-                (local == null && (chosen?.bookType ?: book.files.firstOrNull { it.id == bookFileId }?.bookType ?: book.primaryFileType) == "FB2")
+            val format = local?.kind ?: chosen?.bookType ?: book.files.firstOrNull { it.id == bookFileId }?.bookType ?: book.primaryFileType
+            // No server route renders these; each is converted here into the EPUB the reader shows.
+            val convert: ((File, File) -> Unit)? = when (format) {
+                "FB2" -> Fb2ToEpub::convert
+                "AZW3", "MOBI" -> KindleToEpub::convert
+                else -> null
+            }
+            // The web reader builds its own pages from an FB2, so places inside them differ.
+            val canHighlight = format != "FB2"
             val localFile = local?.let { downloads.localBookFile(bookId) }
             val fileUrl = withContext(Dispatchers.IO) {
-                if (localFile != null && !isFb2) {
+                if (localFile != null && convert == null) {
                     "$ORIGIN/downloads/${book.id}/${localFile.name}"
                 } else {
                     val dir = File(context.cacheDir, "books").apply { mkdirs() }
                     val suffix = bookFileId?.let { "_$it" } ?: ""
                     val epub = File(dir, "epub_${book.id}$suffix.epub")
-                    if (!epub.exists() || epub.length() == 0L) {
-                        if (isFb2) {
-                            // No server route renders FB2; convert it here into the EPUB the reader shows.
-                            val fb2 = localFile ?: File(dir, "fb2_${book.id}$suffix.fb2").also { f ->
+                    // A conversion can't be interrupted, so reopening the book waits for the one still running.
+                    preparing.withLock { if (!epub.exists() || epub.length() == 0L) {
+                        if (convert != null) {
+                            val source = localFile ?: File(dir, "source_${book.id}$suffix").also { f ->
                                 if (!f.exists() || f.length() == 0L) books.downloadToFile(book, bookFileId, f)
                             }
                             // Convert into a temp file and rename on success, so a failed or
@@ -229,21 +276,32 @@ class EpubReaderViewModel @Inject constructor(
                             val part = File(dir, epub.name + ".part")
                             var converted = false
                             try {
-                                Fb2ToEpub.convert(fb2, part)
+                                convert(source, part)
                                 epub.delete()
                                 check(part.renameTo(epub)) { "Could not finalise converted EPUB" }
                                 converted = true
                             } finally {
                                 if (!converted) part.delete()
+                                // Either the EPUB is read from here on, or a retry should fetch a fresh copy.
+                                if (localFile == null) source.delete()
                             }
                         } else {
                             books.downloadToFile(book, bookFileId, epub)
                         }
-                    }
+                    } }
                     "$ORIGIN/books/${epub.name}"
                 }
             }
-            val progress = runCatching { books.epubProgress(bookId) }.getOrNull()
+            remoteProgressJob?.cancel()
+            val progressLoad = runCatching {
+                books.loadEpubProgress(bookId, preferLocal = local != null, remoteScope = viewModelScope)
+            }.getOrElse {
+                if (it is CancellationException) throw it
+                ProgressLoad(null)
+            }
+            val progress = progressLoad.initial
+            val pendingRemote = progressLoad.pendingRemote
+            syncGate = ProgressSyncGate(waitingForRemote = pendingRemote != null)
             val theme = settings.epubTheme() ?: defaultTheme
             val font = settings.epubFontPct()
             val family = settings.epubFont()
@@ -257,12 +315,38 @@ class EpubReaderViewModel @Inject constructor(
                 it.copy(
                     loading = false, title = book.title,
                     fileUrl = fileUrl,
-                    initialCfi = progress?.cfi, cfi = progress?.cfi, percentage = progress?.percentage ?: 0.0,
+                    initialCfi = progress?.cfi, cfi = progress?.cfi, place = progress, percentage = progress?.percentage ?: 0.0,
                     theme = theme, fontPct = font, font = family, linePct = line,
+                    canHighlight = canHighlight,
                 )
             }
-            loadBookmarks()
-        }.onFailure { e -> state.update { it.copy(loading = false, error = friendlyError(e)) } }
+            if (pendingRemote != null) {
+                remoteProgressJob = viewModelScope.launch {
+                    val remote = runCatching { pendingRemote.await() }.getOrElse {
+                        if (it is CancellationException) throw it
+                        RemoteProgress.Unreachable
+                    }
+                    when (val res = syncGate.onRemoteResolved(remote, progress) { a, b -> if (b.cfi != null) a?.cfi == b.cfi else a == b }) {
+                        is RemoteResolution.Jump -> {
+                            val target = res.target
+                            state.update {
+                                it.copy(initialCfi = target.cfi, cfi = target.cfi, place = target, percentage = target.percentage)
+                            }
+                            js(target.cfi?.let { "reader.display(${JSONObject.quote(it)})" } ?: "reader.displayPlace(${placeJson(target)})")
+                        }
+                        is RemoteResolution.Flush -> saver?.changed(res.value)
+                        RemoteResolution.Ready -> {}
+                    }
+                }
+            }
+            if (network.isOnline.value) {
+                loadBookmarks()
+                if (canHighlight) loadHighlights()
+            }
+        }.onFailure { e ->
+            val hint = if (e is KindleBookException) " You can open it with another app from the book's page." else ""
+            state.update { it.copy(loading = false, error = friendlyError(e) + hint) }
+        }
     }
 
     /**
@@ -271,10 +355,13 @@ class EpubReaderViewModel @Inject constructor(
      * location after that (onLocationsReady re-announces the current one),
      * which would otherwise queue a debounced save behind it.
      */
+    fun userMoved() = syncGate.markUserMoved()
+
     fun relocated(cfi: String, percentage: Double, chapter: String, pageLabel: String) {
         if (state.value.exiting) return
         state.update { it.copy(cfi = cfi, percentage = percentage, chapter = chapter, pageLabel = pageLabel) }
-        saver?.changed(EpubProgress(cfi, percentage))
+        val current = EpubProgress(cfi, percentage)
+        if (syncGate.onPositionChanged(current, isUserMove = false)) saver?.changed(current)
         foreground()
     }
 
@@ -299,10 +386,10 @@ class EpubReaderViewModel @Inject constructor(
 
     private fun js(script: String) { commands.tryEmit(script) }
 
-    fun next() = js("reader.next()")
-    fun prev() = js("reader.prev()")
-    fun goTo(target: String) = js("reader.display(${JSONObject.quote(target)})")
-    fun goToPercentage(p: Double) = js("reader.goToPercentage($p)")
+    fun next() { syncGate.markUserMoved(); js("reader.next()") }
+    fun prev() { syncGate.markUserMoved(); js("reader.prev()") }
+    fun goTo(target: String) { syncGate.markUserMoved(); js("reader.display(${JSONObject.quote(target)})") }
+    fun goToPercentage(p: Double) { syncGate.markUserMoved(); js("reader.goToPercentage($p)") }
 
     fun setTheme(name: String) {
         state.update { it.copy(theme = name) }
@@ -352,6 +439,100 @@ class EpubReaderViewModel @Inject constructor(
             .onFailure { e -> state.update { it.copy(syncError = friendlyError(e)) } }
     }
 
+    // ── Highlights ────────────────────────────────────────────────────────
+
+    private fun loadHighlights() = viewModelScope.launch {
+        try {
+            val list = books.highlights(bookId).filter { it.cfi != null }
+            state.update { it.copy(highlights = list) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Offline, say: the book still reads fine without them.
+            Log.w("EpubReader", "Highlights could not be loaded", e)
+        }
+    }
+
+    fun selected(cfi: String, text: String) {
+        if (state.value.canHighlight) state.update { it.copy(selection = TextSelection(cfi, text)) }
+    }
+
+    fun selectionCleared() = state.update { it.copy(selection = null) }
+
+    fun clearSelection() {
+        selectionCleared()
+        js("reader.clearSelection()")
+    }
+
+    /**
+     * Saves the selected text as a highlight. With [withNote] nothing is saved yet: the text
+     * opens as a draft, and becomes a highlight only when its note is saved, so Cancel leaves
+     * no highlight behind.
+     */
+    fun highlightSelection(withNote: Boolean) {
+        val s = state.value
+        val selection = s.selection ?: return
+        // The server refuses a second highlight of exactly the same text.
+        s.highlights.firstOrNull { it.cfi == selection.cfi }?.let {
+            clearSelection()
+            openHighlight(it.id)
+            return
+        }
+        if (withNote) {
+            clearSelection()
+            state.update { it.copy(noteDraft = selection, highlightError = null) }
+            return
+        }
+        changeHighlights(onError = { message -> state.update { it.copy(syncError = message) } }) {
+            val added = books.addHighlight(bookId, selection.cfi, selection.text, s.chapter)
+            state.update { it.copy(highlights = listOf(added) + it.highlights) }
+            if (state.value.selection == selection) clearSelection()
+        }
+    }
+
+    fun discardNoteDraft() = state.update { it.copy(noteDraft = null, highlightError = null) }
+
+    /** Saves the draft as a highlight with [note]. A failure keeps the dialog open with the text. */
+    fun saveNoteDraft(note: String) {
+        val draft = state.value.noteDraft ?: return
+        val chapter = state.value.chapter
+        changeHighlights(::showHighlightError) {
+            val added = books.addHighlight(bookId, draft.cfi, draft.text, chapter, note)
+            state.update { it.copy(highlights = listOf(added) + it.highlights, noteDraft = null) }
+        }
+    }
+
+    fun openHighlight(id: Long?) = state.update { it.copy(openHighlightId = id, highlightError = null) }
+
+    fun saveNote(id: Long, note: String) = changeHighlights(::showHighlightError) {
+        val saved = books.updateHighlightNote(id, note)
+        state.update { s -> s.copy(highlights = s.highlights.map { if (it.id == id) saved else it }, openHighlightId = null) }
+    }
+
+    fun deleteHighlight(id: Long) = changeHighlights(::showHighlightError) {
+        books.deleteHighlight(id)
+        state.update { s -> s.copy(highlights = s.highlights.filter { it.id != id }, openHighlightId = null) }
+    }
+
+    private fun showHighlightError(message: String) = state.update { it.copy(highlightError = message) }
+
+    /** Runs one change at a time, so a double tap cannot save twice. */
+    private fun changeHighlights(onError: (String) -> Unit, change: suspend () -> Unit) {
+        if (state.value.highlightBusy) return
+        state.update { it.copy(highlightBusy = true, highlightError = null) }
+        viewModelScope.launch {
+            try {
+                change()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError(friendlyError(e))
+            } finally {
+                state.update { it.copy(highlightBusy = false) }
+            }
+        }
+    }
+
     // ── Sessions ──────────────────────────────────────────────────────────
 
     fun foreground() {
@@ -363,6 +544,11 @@ class EpubReaderViewModel @Inject constructor(
 
     fun background() {
         val s = state.value
+        if (syncGate.waitingForRemote && syncGate.userMoved) {
+            remoteProgressJob?.cancel()
+            val toSave = syncGate.onStopOrExit(s.cfi?.let { EpubProgress(it, s.percentage) })
+            if (toSave != null) viewModelScope.launch { saver?.saveNow(toSave) }
+        }
         sessions.end(SessionKind.READER, s.percentage, s.cfi)
     }
 
@@ -370,12 +556,14 @@ class EpubReaderViewModel @Inject constructor(
     fun exit(then: () -> Unit) {
         if (state.value.exiting) return
         state.update { it.copy(exiting = true) }
+        remoteProgressJob?.cancel()
         viewModelScope.launch {
             val s = state.value
-            val cfi = s.cfi
-            if (cfi != null) saver?.saveNow(EpubProgress(cfi, s.percentage))
+            val current = s.cfi?.let { EpubProgress(it, s.percentage) }
+            val toSave = syncGate.onStopOrExit(current)
+            if (toSave != null) saver?.saveNow(toSave)
             background()
-            books.notifyProgressChanged(bookId)
+            if (toSave != null) books.notifyProgressChanged(bookId)
             then()
         }
     }
@@ -384,8 +572,20 @@ class EpubReaderViewModel @Inject constructor(
         const val ASSET_HOST = "appassets.androidplatform.net"
         const val ORIGIN = "https://$ASSET_HOST"
         const val PAGE = "$ORIGIN/assets/reader/index.html"
+
+        private val preparing = Mutex()
+
+        /** Downloaded kinds this reader shows, as they are or converted. */
+        private val OPENS_HERE = setOf("EPUB", "FB2", "AZW3", "MOBI")
     }
 }
+
+/** The position the page finds for itself when there is no CFI; a missing field is left out. */
+private fun placeJson(place: EpubProgress): String = JSONObject()
+    .putOpt("href", place.href)
+    .putOpt("chapterPct", place.contentSourceProgressPercent)
+    .put("pct", place.percentage)
+    .toString()
 
 /**
  * Wraps a JS statement injected via `evaluateJavascript` so a call-site
@@ -412,11 +612,15 @@ private class ReaderBridge(private val vm: EpubReaderViewModel, private val tapp
     private val main = Handler(Looper.getMainLooper())
     private fun onMain(block: () -> Unit) { main.post(block) }
 
+    @JavascriptInterface fun onUserMoved() = onMain { vm.userMoved() }
     @JavascriptInterface fun onRelocated(cfi: String, percentage: Double, chapter: String, atEnd: Boolean, pageLabel: String) = onMain { vm.relocated(cfi, percentage, chapter, pageLabel) }
     @JavascriptInterface fun onReady(tocJson: String) = onMain { vm.ready(tocJson) }
     @JavascriptInterface fun onLocationsReady(total: Int) = onMain { vm.locationsReady(total) }
     @JavascriptInterface fun onError(message: String) = onMain { vm.pageError(message) }
     @JavascriptInterface fun onTap() = onMain(tapped)
+    @JavascriptInterface fun onSelected(cfi: String, text: String) = onMain { vm.selected(cfi, text) }
+    @JavascriptInterface fun onSelectionCleared() = onMain { vm.selectionCleared() }
+    @JavascriptInterface fun onHighlightTap(id: String) = onMain { vm.openHighlight(id.toLongOrNull()) }
 }
 
 /**
@@ -440,6 +644,10 @@ private val readerMimeOverrides = mapOf(
     "epub" to "application/epub+zip",
     "fb2" to "application/x-fictionbook+xml",
 )
+
+private fun highlightsJson(highlights: List<Highlight>): String = JSONArray().apply {
+    highlights.forEach { put(JSONObject().put("id", it.id.toString()).put("cfi", it.cfi).put("color", it.displayColor)) }
+}.toString()
 
 /** The reading-area colors a book can be shown in; matches `reader.js`'s `themes` map. */
 private data class ReaderThemeOption(val key: String, val label: String, val background: Color, val onBackground: Color)
@@ -466,6 +674,8 @@ fun EpubReaderScreen(
     val state by vm.state.collectAsStateWithLifecycle()
     var chrome by remember { mutableStateOf(true) }
     var sheet by remember { mutableStateOf<String?>(null) }
+    // The top bar's overflow menu on narrow screens; held here so it pauses the auto-hide.
+    var barMenu by remember { mutableStateOf(false) }
     var pageLoaded by remember { mutableStateOf(false) }
     var drag by remember { mutableStateOf<Float?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
@@ -481,16 +691,16 @@ fun EpubReaderScreen(
     val view = LocalView.current
     val context = LocalContext.current
     val exit = { vm.exit(onBack) }
-    BackHandler { exit() }
+    BackHandler { if (state.selection != null) vm.clearSelection() else exit() }
     VolumeKeyPaging(vm.volumeKeys) { forward -> if (forward) vm.next() else vm.prev() }
     KeepScreenOn(vm.keepScreenOn)
     LifecycleEventEffect(Lifecycle.Event.ON_START) { vm.foreground() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { vm.background() }
 
     // The bars float over the text, so they close themselves after a few idle seconds. Any
-    // interaction (a sheet opening, a slider drag, a page turn) restarts the countdown.
-    LaunchedEffect(chrome, sheet, drag != null, state.cfi) {
-        if (!chrome || sheet != null || drag != null) return@LaunchedEffect
+    // interaction (a sheet or menu opening, a slider drag, a page turn) restarts the countdown.
+    LaunchedEffect(chrome, sheet, barMenu, drag != null, state.cfi) {
+        if (!chrome || sheet != null || barMenu || drag != null) return@LaunchedEffect
         delay(CHROME_AUTO_HIDE_MS)
         chrome = false
     }
@@ -539,12 +749,13 @@ fun EpubReaderScreen(
         // configChanges doesn't cover) still lands on the current page, not the one the
         // book happened to be on when this screen first loaded.
         val cfi = (state.cfi ?: state.initialCfi)?.let { JSONObject.quote(it) } ?: "null"
+        val place = state.place?.let(::placeJson) ?: "null"
         val widthCss = (size.width / density).toInt()
         val heightCss = (size.height / density).toInt()
         webView?.evaluateJavascript(
             guardedEval(
                 "reader.open(${JSONObject.quote(url)}, $cfi, ${JSONObject.quote(state.theme)}, " +
-                    "${state.fontPct}, ${JSONObject.quote(state.font)}, ${state.linePct}, $widthCss, $heightCss)",
+                    "${state.fontPct}, ${JSONObject.quote(state.font)}, ${state.linePct}, $widthCss, $heightCss, $place)",
             ),
             null,
         )
@@ -558,6 +769,10 @@ fun EpubReaderScreen(
         val widthCss = (size.width / density).toInt()
         val heightCss = (size.height / density).toInt()
         webView?.evaluateJavascript(guardedEval("reader.resize($widthCss, $heightCss)"), null)
+    }
+    // The page keeps its own copy and redraws it on every chapter it shows.
+    LaunchedEffect(opened, webView, state.highlights) {
+        if (opened) webView?.evaluateJavascript(guardedEval("reader.setHighlights(${highlightsJson(state.highlights)})"), null)
     }
     LaunchedEffect(webView) {
         val w = webView ?: return@LaunchedEffect
@@ -673,11 +888,35 @@ fun EpubReaderScreen(
                 IconButton(onClick = { if (!here) vm.addBookmark(); sheet = "bookmarks" }) {
                     Icon(if (here) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder, "Bookmarks", tint = if (here) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                 }
+                // Four actions leave a narrow phone's title only a word or two, so below
+                // COMPACT_BAR_WIDTH the two used least move into a menu.
+                val compact = state.canHighlight && LocalConfiguration.current.screenWidthDp < COMPACT_BAR_WIDTH_DP
+                if (state.canHighlight && !compact) {
+                    IconButton(onClick = { sheet = "highlights" }) { Icon(Icons.Rounded.EditNote, "Highlights") }
+                }
                 IconButton(onClick = { sheet = "chapters" }) { Icon(Icons.AutoMirrored.Rounded.List, "Chapters") }
-                IconButton(onClick = { sheet = "display" }) { Icon(Icons.Rounded.FormatSize, "Display") }
+                if (compact) {
+                    Box {
+                        IconButton(onClick = { barMenu = true }) { Icon(Icons.Rounded.MoreVert, "More") }
+                        DropdownMenu(expanded = barMenu, onDismissRequest = { barMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Highlights") },
+                                leadingIcon = { Icon(Icons.Rounded.EditNote, null) },
+                                onClick = { barMenu = false; sheet = "highlights" },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Display") },
+                                leadingIcon = { Icon(Icons.Rounded.FormatSize, null) },
+                                onClick = { barMenu = false; sheet = "display" },
+                            )
+                        }
+                    }
+                } else {
+                    IconButton(onClick = { sheet = "display" }) { Icon(Icons.Rounded.FormatSize, "Display") }
+                }
             }
         }
-        AnimatedVisibility(visible = chrome && !state.loading, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
+        AnimatedVisibility(visible = chrome && !state.loading && state.selection == null, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter)) {
             ReaderBar(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
                 Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -723,18 +962,59 @@ fun EpubReaderScreen(
                 }
             }
         }
+        if (state.selection != null) {
+            SelectionBar(
+                busy = state.highlightBusy,
+                onHighlight = { vm.highlightSelection(withNote = false) },
+                onNote = { vm.highlightSelection(withNote = true) },
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 8.dp),
+            )
+        }
         if (state.exiting) {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
+                ReaderLoadingIndicator()
+            }
         }
         state.syncError?.let {
-            Snackbar(
-                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
-                action = { TextButton(onClick = vm::clearSyncError) { Text("OK") } },
-            ) { Text(it) }
+            MessageSnackbar(it, onDismiss = vm::clearSyncError, modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp))
         }
     }
 
+    state.noteDraft?.let { draft ->
+        HighlightDialog(
+            title = "Add note",
+            text = draft.text,
+            position = draft.cfi,
+            initialNote = "",
+            busy = state.highlightBusy,
+            error = state.highlightError,
+            onSave = vm::saveNoteDraft,
+            onDelete = null,
+            onDismiss = vm::discardNoteDraft,
+        )
+    }
+    state.highlights.firstOrNull { it.id == state.openHighlightId }?.let { h ->
+        HighlightDialog(
+            title = "Highlight",
+            text = h.text,
+            position = h.cfi ?: h.id.toString(),
+            initialNote = h.note.orEmpty(),
+            busy = state.highlightBusy,
+            error = state.highlightError,
+            onSave = { vm.saveNote(h.id, it) },
+            onDelete = { vm.deleteHighlight(h.id) },
+            onDismiss = { vm.openHighlight(null) },
+        )
+    }
+
     when (sheet) {
+        "highlights" -> ModalBottomSheet(onDismissRequest = { sheet = null }) {
+            HighlightList(
+                state.highlights,
+                onOpen = { h -> h.cfi?.let { vm.goTo(it) }; sheet = null },
+                onEdit = { h -> sheet = null; vm.openHighlight(h.id) },
+            )
+        }
         "chapters" -> ModalBottomSheet(onDismissRequest = { sheet = null }) {
             Text("Chapters", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(24.dp, 8.dp))
             if (state.toc.isEmpty()) {

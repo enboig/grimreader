@@ -45,6 +45,7 @@ class AuthRepository @Inject constructor(
     private val sessionStore: PersistedSessionStore,
     private val clients: ClientHolder,
     private val oidc: OidcFlow,
+    private val network: NetworkMonitor,
     // Lazy: these three watch [currentUser], so the edge back to them cannot
     // be resolved while this repository is being built.
     private val progress: Lazy<ProgressStore>,
@@ -72,6 +73,14 @@ class AuthRepository @Inject constructor(
             }
         }
         scope.launch {
+            network.networkChanged.collect {
+                clients.client.value?.resetBackoff()
+                if (_state.value == AppState.SignedIn && _currentUser.value == null) {
+                    refreshCurrentUser()
+                }
+            }
+        }
+        scope.launch {
             sessionStore.warm()
             val url = settings.serverUrlNow()
             if (url == null) {
@@ -79,7 +88,7 @@ class AuthRepository @Inject constructor(
             } else {
                 clients.configure(url)
                 _state.value = if (sessionStore.isSignedIn) AppState.SignedIn else AppState.SignedOut()
-                if (sessionStore.isSignedIn) refreshCurrentUser()
+                if (sessionStore.isSignedIn && network.isOnline.value) refreshCurrentUser()
             }
         }
     }
@@ -162,6 +171,7 @@ class AuthRepository @Inject constructor(
 
     /** Keeps the last known user when the fetch fails; sign-out and expiry are what clear it. */
     suspend fun refreshCurrentUser() {
+        if (!network.isOnline.value) return
         val fetched = try {
             client().api.currentUser()
         } catch (e: CancellationException) {
@@ -232,7 +242,7 @@ class AuthRepository @Inject constructor(
 /** A plain `http` address for a host outside the local network: never accepted. */
 class RefusedInsecureServerException(host: String? = null) : IllegalArgumentException(
     "Plain http is only allowed for servers on your own network or tailnet (a local or Tailscale IP address, " +
-        "localhost, or a .local, .lan, .home, .internal or .ts.net name), and ${host?.let { "\"$it\" is not one" } ?: "this address is not one"}. " +
+        "localhost, or a .local, .lan, .home, .internal, .fritz.box or .ts.net name), and ${host?.let { "\"$it\" is not one" } ?: "this address is not one"}. " +
         "Use https:// for this server; on Tailscale, `tailscale serve` gives it an https:// .ts.net address.",
 )
 

@@ -30,6 +30,8 @@ import com.schmitzkr.grimreader.core.playback.trackRelativeMs
 import com.schmitzkr.grimreader.data.BooksRepository
 import com.schmitzkr.grimreader.data.ClientHolder
 import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.ProgressLoad
+import com.schmitzkr.grimreader.data.RemoteProgress
 import androidx.media3.datasource.DefaultDataSource
 import android.net.Uri
 import com.schmitzkr.grimreader.data.SessionKind
@@ -39,6 +41,7 @@ import com.schmitzkr.grimreader.ui.formatClock
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -74,6 +77,9 @@ import javax.inject.Inject
  *    the session and save.
  * Per-book state is keyed by the book it was recorded for ([Pause]) or by
  * the session's own book ([endSession]) and is never applied to another.
+ *
+ * A downloaded book can start before a slow server has said where it was
+ * left. [ListeningGate] holds its saves until then; see [followServer].
  */
 @UnstableApi
 @AndroidEntryPoint
@@ -94,6 +100,12 @@ class PlaybackService : MediaLibraryService() {
     private var lastSavedBookId: Long? = null
     /** Main thread only: the newest position seen, for closing a session after the player has moved on. */
     private var lastSnapshot: ProgressSnapshot? = null
+    /** Main thread only: says when [gateBookId]'s position may be saved. */
+    private var gateBookId: Long? = null
+    private var gate = ListeningGate()
+    private var remoteProgressJob: Job? = null
+    /** Main thread only: the service's own seek (item index, position) whose event is still to come, so it is not taken for the listener's. */
+    private var ownSeek: Pair<Int, Long>? = null
 
     /** Main thread only: the book whose saved speed is being applied before its items are current. */
     private var applyingSpeedForBookId: Long? = null
@@ -140,9 +152,10 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         ticker?.cancel()
+        remoteProgressJob?.cancel()
         // Read the player here on Main; the post outlives this scope.
         endSession()
-        snapshotProgress()?.let { postProgress(it, sessionEnded = true, ioScope = detachedIo) }
+        snapshotProgress()?.takeIf(::maySave)?.let { postProgress(it, sessionEnded = true, ioScope = detachedIo) }
         session?.run {
             player.release()
             release()
@@ -188,7 +201,8 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future(Dispatchers.IO) {
             if (!isTrusted(session, browser)) return@future LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED)
-            runCatching { ImmutableList.copyOf(children(parentId)) }
+            // A browser may ask in pages, and refuses more than it asked for.
+            runCatching { ImmutableList.copyOf(pageOf(children(parentId), page, pageSize)) }
                 .map { LibraryResult.ofItemList(it, params) }
                 .getOrElse { LibraryResult.ofError(SessionError.ERROR_UNKNOWN) }
         }
@@ -249,13 +263,19 @@ class PlaybackService : MediaLibraryService() {
         /** IO: the previous book's position goes out, then the new one's items and start position come back. */
         private suspend fun resolveBook(bookId: Long): MediaItemsWithStartPosition {
             saveProgress(sessionEnded = true)
+            downloads.awaitReady()
             // A downloaded book plays from disk with no network at all.
             val local = downloads.record(bookId)
             val book = local?.book ?: books.book(bookId)
             val info = local?.info ?: books.audiobookInfo(bookId)
-            val progress = runCatching { books.audiobookProgress(bookId) }
-                .onFailure { if (it is CancellationException) throw it }
-                .getOrNull()
+            val progressLoad = runCatching {
+                books.loadAudiobookProgress(bookId, preferLocal = local != null, remoteScope = scope)
+            }.getOrElse {
+                if (it is CancellationException) throw it
+                ProgressLoad(null)
+            }
+            val progress = progressLoad.initial
+            val pendingRemote = progressLoad.pendingRemote
             fun fileUrl(file: java.io.File?): String? = file?.let { Uri.fromFile(it).toString() }
             val items = playableItems(
                 book, info,
@@ -265,21 +285,17 @@ class PlaybackService : MediaLibraryService() {
                 streamUrl = (if (local != null) fileUrl(downloads.localAudio(bookId, null)) else null) ?: books.streamUrl(bookId),
                 trackUrl = { i -> (if (local != null) fileUrl(downloads.localAudio(bookId, i)) else null) ?: books.trackStreamUrl(bookId, i) },
             )
-            val index: Int
-            val position: Long
-            if (progress == null) {
-                index = 0; position = 0L
-            } else if (info.folderBased && info.tracks.isNotEmpty()) {
-                val trackIndex = progress.trackIndex
-                    ?: info.tracks.lastOrNull { it.cumulativeStartMs <= progress.positionMs }?.index
-                    ?: 0
-                index = trackIndex.coerceIn(0, items.size - 1)
-                position = progress.trackPositionMs
-                    ?: trackRelativeMs(progress.positionMs, index, info.tracks, folderBased = true)
-            } else {
-                index = 0; position = progress.positionMs
-            }
+            val (index, position) = startPositionFor(info, items.size, progress)
             val speed = settings.speedFor(bookId)
+            withContext(Dispatchers.Main.immediate) {
+                remoteProgressJob?.cancel()
+                gateBookId = bookId
+                val opened = ListeningGate(progress?.positionMs ?: 0L, waitingForServer = pendingRemote != null)
+                gate = opened
+                if (pendingRemote != null) {
+                    remoteProgressJob = scope.launch { followServer(opened, info, pendingRemote) }
+                }
+            }
             scope.launch {
                 // The new book's items are not current yet; keep the listener from
                 // saving this speed against the previous book.
@@ -287,6 +303,49 @@ class PlaybackService : MediaLibraryService() {
                 try { player.setPlaybackSpeed(speed) } finally { applyingSpeedForBookId = null }
             }
             return MediaItemsWithStartPosition(items, index, position)
+        }
+
+        /** Main thread: moves the player to the server's position once it arrives, unless the listener has chosen another. */
+        private suspend fun followServer(
+            opened: ListeningGate,
+            info: com.schmitzkr.grimreader.core.model.AudiobookInfo,
+            pending: Deferred<RemoteProgress<AudiobookProgress>>,
+        ) {
+            val remote = runCatching { pending.await() }.getOrElse {
+                if (it is CancellationException) throw it
+                RemoteProgress.Unreachable
+            }
+            val found = (remote as? RemoteProgress.Found)?.value
+            val answer: RemoteProgress<Long> = when (remote) {
+                is RemoteProgress.Found -> RemoteProgress.Found(remote.value.positionMs)
+                RemoteProgress.None -> RemoteProgress.None
+                RemoteProgress.Unreachable -> RemoteProgress.Unreachable
+            }
+            if (opened.serverAnswered(answer) == null) {
+                // Saves what was played meanwhile; a paused player has no ticker to do it.
+                saveProgress(sessionEnded = false)
+                return
+            }
+            val (index, position) = startPositionFor(info, player.mediaItemCount, found)
+            // The jump is not listening: one session ends before it, another begins after.
+            endSession()
+            seekOwn(index, position)
+            if (player.isPlaying) beginSession()
+        }
+
+        private fun startPositionFor(info: com.schmitzkr.grimreader.core.model.AudiobookInfo, itemCount: Int, progress: AudiobookProgress?): Pair<Int, Long> {
+            if (progress == null || itemCount <= 0) return 0 to 0L
+            return if (info.folderBased && info.tracks.isNotEmpty()) {
+                val trackIndex = progress.trackIndex
+                    ?: info.tracks.lastOrNull { it.cumulativeStartMs <= progress.positionMs }?.index
+                    ?: 0
+                val clamped = trackIndex.coerceIn(0, itemCount - 1)
+                val pos = progress.trackPositionMs
+                    ?: trackRelativeMs(progress.positionMs, clamped, info.tracks, folderBased = true)
+                clamped to pos
+            } else {
+                0 to progress.positionMs
+            }
         }
 
         override fun onAddMediaItems(
@@ -353,6 +412,7 @@ class PlaybackService : MediaLibraryService() {
 
         /** Another book's item is current (or none): the running session was that other book's and ends at its own position. */
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && mediaItem?.bookId == gateBookId) gate.itemsSet()
             val running = sessions.current(SessionKind.AUDIO) ?: return
             if (mediaItem?.bookId != running.bookId) {
                 endSession()
@@ -376,6 +436,19 @@ class PlaybackService : MediaLibraryService() {
             scope.launch(Dispatchers.IO) { settings.rememberSpeed(bookId, playbackParameters.speed) }
         }
 
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+            if (ownSeek == newPosition.mediaItemIndex to newPosition.positionMs) {
+                ownSeek = null
+                return
+            }
+            if (player.currentMediaItem?.bookId == gateBookId) gate.seeked()
+        }
+
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             Log.w(TAG, "Playback error", error)
         }
@@ -391,14 +464,20 @@ class PlaybackService : MediaLibraryService() {
         if (back.isZero) return
         val target = player.currentPosition - back.toMillis()
         if (target > 0 || player.currentMediaItemIndex == 0) {
-            player.seekTo(maxOf(0L, target))
+            seekOwn(player.currentMediaItemIndex, maxOf(0L, target))
         } else {
             // Cross into the previous track.
             val prev = player.currentMediaItemIndex - 1
             val prevDuration = player.getMediaItemAt(prev).mediaMetadata.extras
                 ?.getLong(Extras.TRACK_DURATION_MS, 0L) ?: 0L
-            player.seekTo(prev, maxOf(0L, prevDuration + target))
+            seekOwn(prev, maxOf(0L, prevDuration + target))
         }
+    }
+
+    /** A seek of the service's own (auto-rewind, the jump to the server's position), not the listener's. */
+    private fun seekOwn(index: Int, positionMs: Long) {
+        ownSeek = index to positionMs
+        player.seekTo(index, positionMs)
     }
 
     // ── Listening sessions (Main thread: they read the player) ────────────
@@ -479,9 +558,14 @@ class PlaybackService : MediaLibraryService() {
 
     /** Safe from any thread: hops to Main for the read, posts on IO. */
     private suspend fun saveProgress(sessionEnded: Boolean) {
-        val snapshot = withContext(Dispatchers.Main.immediate) { snapshotProgress()?.also { lastSnapshot = it } } ?: return
+        val snapshot = withContext(Dispatchers.Main.immediate) {
+            snapshotProgress()?.also { lastSnapshot = it }?.takeIf(::maySave)
+        } ?: return
         postProgress(snapshot, sessionEnded)
     }
+
+    /** Main thread only. */
+    private fun maySave(s: ProgressSnapshot): Boolean = s.bookId != gateBookId || gate.shouldSave(s.progress.positionMs)
 
     companion object {
         private const val TAG = "PlaybackService"

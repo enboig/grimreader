@@ -22,7 +22,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,8 +40,10 @@ import com.schmitzkr.grimreader.core.model.Book
 import com.schmitzkr.grimreader.core.model.CountedOption
 import com.schmitzkr.grimreader.data.BooksRepository
 import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.NetworkMonitor
 import com.schmitzkr.grimreader.data.Settings
 import androidx.compose.material.icons.rounded.DownloadDone
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
@@ -52,7 +53,9 @@ import com.schmitzkr.grimreader.ui.components.EmptyState
 import com.schmitzkr.grimreader.ui.components.ErrorState
 import com.schmitzkr.grimreader.ui.components.FilterPill
 import com.schmitzkr.grimreader.ui.components.LoadingState
+import com.schmitzkr.grimreader.ui.components.RefreshableContent
 import com.schmitzkr.grimreader.ui.friendlyError
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -84,19 +87,18 @@ enum class StatusFilter(val label: String, val statuses: List<String>?) {
 }
 
 /**
- * Counts for the status pills. The server's facet only counts books with a
- * progress row, so Unread is the explicit UNREAD entries plus every book
- * the facet never saw.
+ * Counts for the status pills, out of [total] books. Unread takes in every
+ * book the server's facet never saw: servers differ in whether they count
+ * a book nobody opened as `UNSET` or leave it out.
  */
-fun statusCounts(fileTypes: List<CountedOption>, readStatuses: List<CountedOption>): Map<StatusFilter, Int> {
-    val total = fileTypes.sumOf { it.count }
+fun statusCounts(total: Int, readStatuses: List<CountedOption>): Map<StatusFilter, Int> {
     val counted = readStatuses.sumOf { it.count }
     fun of(names: List<String>) = readStatuses.filter { it.name in names }.sumOf { it.count }
     val untracked = (total - counted).coerceIn(0, total)
     return mapOf(
         StatusFilter.ALL to total,
         StatusFilter.IN_PROGRESS to of(StatusFilter.IN_PROGRESS.statuses!!),
-        StatusFilter.UNREAD to of(listOf("UNREAD")) + untracked,
+        StatusFilter.UNREAD to of(StatusFilter.UNREAD.statuses!!) + untracked,
         StatusFilter.FINISHED to of(StatusFilter.FINISHED.statuses!!),
     )
 }
@@ -120,7 +122,8 @@ data class LibraryUiState(
 class LibraryViewModel @Inject constructor(
     private val books: BooksRepository,
     private val settings: Settings,
-    downloads: DownloadManager,
+    private val downloads: DownloadManager,
+    private val network: NetworkMonitor,
 ) : ViewModel() {
     val downloadedIds = downloads.state
         .map { m -> m.filterValues { it.isDone }.keys }
@@ -145,11 +148,13 @@ class LibraryViewModel @Inject constructor(
         }
         viewModelScope.launch {
             runCatching { books.filterOptions(libraryId) }.onSuccess { options ->
+                // The file types count a book once per format it comes in.
+                val total = books.libraryBookCount(libraryId) ?: options.fileTypes.sumOf { o -> o.count }
                 state.update {
                     it.copy(
-                        statusCounts = statusCounts(options.fileTypes, options.readStatuses),
+                        statusCounts = statusCounts(total, options.readStatuses),
                         typeCounts = TypeFilter.entries.associateWith { t ->
-                            if (t.fileTypes == null) options.fileTypes.sumOf { o -> o.count }
+                            if (t.fileTypes == null) total
                             else options.fileTypes.filter { o -> o.name in t.fileTypes }.sumOf { o -> o.count }
                         },
                     )
@@ -163,8 +168,14 @@ class LibraryViewModel @Inject constructor(
         books.progressChanged.collect { load(quiet = true) }
     }
 
-    fun coverUrl(book: Book) = books.coverUrl(book)
-    fun fallbackCoverUrl(book: Book): String? = if (book.isAudiobook) books.fallbackCoverUrl(book) else null
+    fun coverUrl(book: Book): String =
+        if (!network.isOnline.value) downloads.localCoverUri(book.id) ?: books.coverUrl(book)
+        else books.coverUrl(book)
+
+    fun fallbackCoverUrl(book: Book): String? =
+        if (book.isAudiobook) books.fallbackCoverUrl(book) else null
+
+    fun offlineCoverUrl(book: Book): String? = downloads.localCoverUri(book.id)
 
     fun setSort(sort: LibrarySort) { state.update { it.copy(sort = sort) }; load(); rememberFilters() }
     fun setType(type: TypeFilter) { state.update { it.copy(type = type) }; load(); rememberFilters() }
@@ -202,16 +213,22 @@ class LibraryViewModel @Inject constructor(
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             if (!quiet) state.update { it.copy(loading = true, error = null) }
-            runCatching {
-                books.libraryBooks(
+            try {
+                val list = books.libraryBooks(
                     libraryId,
                     sort = s.sort.sort,
                     dir = s.sort.dir,
                     fileTypes = s.type.fileTypes,
                     statuses = s.status.statuses,
+                    // A quiet reload has the whole list on screen already.
+                    onFirstPage = { first -> if (!quiet) state.update { it.copy(loading = false, books = first) } },
                 )
-            }.onSuccess { list -> state.update { it.copy(loading = false, refreshing = false, books = list) } }
-                .onFailure { e -> state.update { it.copy(loading = false, refreshing = false, error = friendlyError(e)) } }
+                state.update { it.copy(loading = false, refreshing = false, error = null, books = list) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                state.update { it.copy(loading = false, refreshing = false, error = friendlyError(e)) }
+            }
         }
     }
 }
@@ -243,7 +260,7 @@ fun LibraryScreen(
             Text(
                 titleOverride ?: "Library",
                 style = MaterialTheme.typography.headlineMedium,
-                modifier = Modifier.weight(1f).padding(start = if (onBack == null) 8.dp else 0.dp),
+                modifier = Modifier.weight(1f).padding(start = if (onBack == null) 8.dp else 0.dp).screenTitle(),
             )
             if (onOpenSearch != null) {
                 IconButton(onClick = onOpenSearch) { Icon(Icons.Rounded.Search, "Search") }
@@ -312,13 +329,14 @@ fun LibraryScreen(
                 },
                 art = true,
             )
-            else -> PullToRefreshBox(isRefreshing = state.refreshing, onRefresh = vm::refresh) {
+            else -> RefreshableContent(isRefreshing = state.refreshing, onRefresh = vm::refresh) {
                 BookGrid(
                     books = shown,
                     coverUrl = vm::coverUrl,
                     onOpen = onOpenBook,
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 160.dp),
                     fallbackUrl = vm::fallbackCoverUrl,
+                    offlineCoverUrl = vm::offlineCoverUrl,
                     downloadedIds = downloaded,
                 )
             }

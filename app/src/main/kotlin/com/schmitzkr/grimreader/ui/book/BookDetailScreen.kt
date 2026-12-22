@@ -35,7 +35,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,17 +59,20 @@ import com.schmitzkr.grimreader.core.model.Book
 import com.schmitzkr.grimreader.core.model.BookFile
 import com.schmitzkr.grimreader.core.model.FileReader
 import com.schmitzkr.grimreader.core.model.PageFormat
+import com.schmitzkr.grimreader.core.model.ReadingTarget
+import com.schmitzkr.grimreader.core.model.reads
 import com.schmitzkr.grimreader.ui.components.GrimCard
-import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.Box
 import java.io.File
 import androidx.compose.material.icons.automirrored.rounded.Send
+import com.schmitzkr.grimreader.data.AppState
 import com.schmitzkr.grimreader.data.AuthRepository
 import com.schmitzkr.grimreader.data.BooksRepository
 import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.NetworkMonitor
 import com.schmitzkr.grimreader.ui.sendErrorMessage
 import com.schmitzkr.grimreader.data.DownloadStatus
 import com.schmitzkr.grimreader.ui.formatBytes
@@ -79,16 +82,25 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.DownloadDone
 import com.schmitzkr.grimreader.playback.PlayerController
 import com.schmitzkr.grimreader.ui.components.BookCover
+import com.schmitzkr.grimreader.ui.components.BookRow
 import com.schmitzkr.grimreader.ui.components.ErrorState
 import com.schmitzkr.grimreader.ui.components.LoadingState
+import com.schmitzkr.grimreader.ui.components.MessageSnackbar
 import com.schmitzkr.grimreader.ui.components.SectionLabel
+import com.schmitzkr.grimreader.ui.components.downloadPercent
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import com.schmitzkr.grimreader.ui.friendlyError
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlinx.coroutines.withContext
 
 private const val MESSAGE_FLASH_MS = 5_000L
 
@@ -105,6 +117,7 @@ class BookDetailViewModel @Inject constructor(
     val downloads: DownloadManager,
     private val context: Context,
     private val auth: AuthRepository,
+    private val network: NetworkMonitor,
     savedState: SavedStateHandle,
 ) : ViewModel() {
     val user = auth.currentUser
@@ -147,7 +160,7 @@ class BookDetailViewModel @Inject constructor(
     val opening = MutableStateFlow<Long?>(null)
 
     /**
-     * For a format with no reader here (MOBI, AZW3, supplementary files):
+     * For a format with no reader here (supplementary files), or a Kindle book that another app shows better:
      * fetch the file into the cache and hand it to whatever app can show it.
      */
     fun openWith(book: Book, file: BookFile) {
@@ -165,7 +178,11 @@ class BookDetailViewModel @Inject constructor(
                 }
                 val dir = File(context.cacheDir, "share").apply { mkdirs() }
                 val target = File(dir, "${book.id}-${file.id}.$ext")
-                if (!target.exists() || target.length() == 0L) books.downloadToFile(book, file.id, target)
+                if (!target.exists() || target.length() == 0L) {
+                    val downloaded = downloads.localBookFile(book.id)?.takeIf { downloads.record(book.id)?.fileId == file.id }
+                    if (downloaded != null) withContext(Dispatchers.IO) { downloaded.copyTo(target, overwrite = true) }
+                    else books.downloadToFile(book, file.id, target)
+                }
                 val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", target)
                 val view = Intent(Intent.ACTION_VIEW)
                     .setDataAndType(uri, mime)
@@ -179,22 +196,77 @@ class BookDetailViewModel @Inject constructor(
     private val bookId: Long = savedState.get<Long>("id") ?: -1L
     val state = MutableStateFlow<BookUiState>(BookUiState.Loading)
 
+    val isOnline = network.isOnline
+
+    /** Books like this one; empty until they arrive, and when they can't be had. */
+    val moreLikeThis = MutableStateFlow<List<Book>>(emptyList())
+
     init {
         load()
+        viewModelScope.launch { loadMoreLikeThis() }
         viewModelScope.launch { books.progressChanged.collect { if (it == bookId) load(quiet = true) } }
     }
 
-    fun coverUrl(book: Book) = books.coverUrl(book)
-    fun fallbackCoverUrl(book: Book) = if (book.isAudiobook) books.fallbackCoverUrl(book) else null
+    /** Waits for the book to be on screen, and asks again after a reconnect if there is still nothing to show. */
+    private suspend fun loadMoreLikeThis() {
+        combine(state, network.isOnline, auth.state) { book, online, app ->
+            book is BookUiState.Ready && online && app == AppState.SignedIn
+        }.distinctUntilChanged().collectLatest { canLoad ->
+            if (!canLoad || moreLikeThis.value.isNotEmpty()) return@collectLatest
+            try {
+                moreLikeThis.value = books.recommendedBooks(bookId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // An extra: without it the row just stays away.
+            }
+        }
+    }
+
+    fun coverUrl(book: Book): String =
+        if (!network.isOnline.value) downloads.localCoverUri(book.id) ?: books.coverUrl(book)
+        else books.coverUrl(book)
+
+    fun fallbackCoverUrl(book: Book): String? =
+        if (book.isAudiobook) books.fallbackCoverUrl(book) else null
+
+    fun offlineCoverUrl(book: Book): String? = downloads.localCoverUri(book.id)
 
     fun load(quiet: Boolean = false) {
         // The Send button hangs on the user's permissions; a missed or stale fetch is retried with each page load.
-        if (!quiet) viewModelScope.launch { auth.refreshCurrentUser() }
+        if (!quiet && network.isOnline.value) viewModelScope.launch { auth.refreshCurrentUser() }
         viewModelScope.launch {
+            downloads.awaitReady()
+            val local = downloads.record(bookId)?.book
+            if (local != null) {
+                // Show downloaded books immediately from disk only when nothing is on screen yet,
+                // so a quiet reload (e.g. after "Mark finished") never reverts to the download-time record.
+                if (state.value !is BookUiState.Ready) {
+                    val localPct = books.localProgressPercentage(bookId)
+                    state.value = BookUiState.Ready(
+                        if (localPct != null) local.copy(readProgress = localPct) else local,
+                    )
+                }
+                if (!network.isOnline.value) {
+                    val current = state.value
+                    if (current is BookUiState.Ready) {
+                        val localPct = books.localProgressPercentage(bookId)
+                        if (localPct != null) state.value = BookUiState.Ready(current.book.copy(readProgress = localPct))
+                    }
+                    return@launch
+                }
+                runCatching { books.book(bookId) }
+                    .onSuccess { fresh ->
+                        val merged = books.localProgressPercentage(bookId)
+                            ?.takeIf { fresh.readProgress == null }
+                            ?.let { fresh.copy(readProgress = it) }
+                            ?: fresh
+                        state.value = BookUiState.Ready(merged)
+                    }
+                return@launch
+            }
             if (!quiet) state.value = BookUiState.Loading
             runCatching { books.book(bookId) }
-                // Offline, a downloaded book still opens from its record.
-                .recoverCatching { e -> downloads.record(bookId)?.book ?: throw e }
                 .onSuccess { state.value = BookUiState.Ready(it) }
                 .onFailure { if (!quiet) state.value = BookUiState.Error(friendlyError(it)) }
         }
@@ -214,7 +286,9 @@ class BookDetailViewModel @Inject constructor(
 fun BookDetailScreen(
     bookId: Long,
     onBack: () -> Unit,
+    onOpenBook: (Long) -> Unit,
     onOpenPlayer: () -> Unit,
+    onRead: (ReadingTarget) -> Unit,
     onOpenReader: (PageFormat) -> Unit,
     onOpenEpub: (Long?) -> Unit,
     vm: BookDetailViewModel = hiltViewModel(key = "book-$bookId"),
@@ -238,6 +312,8 @@ fun BookDetailScreen(
     val message by vm.message.collectAsStateWithLifecycle()
     val sending by vm.sending.collectAsStateWithLifecycle()
     val user by vm.user.collectAsStateWithLifecycle()
+    val moreLikeThis by vm.moreLikeThis.collectAsStateWithLifecycle()
+    val online by vm.isOnline.collectAsStateWithLifecycle()
     var removeConfirm by remember { mutableStateOf<Long?>(null) }
     removeConfirm?.let { bytes ->
         com.schmitzkr.grimreader.ui.downloads.RemoveDownloadDialog(
@@ -263,7 +339,11 @@ fun BookDetailScreen(
                     Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
-                        .padding(start = 24.dp, end = 24.dp, bottom = 160.dp),
+                        .padding(bottom = 160.dp),
+                ) {
+                // The cover row below scrolls to the page's edges; everything else keeps its margins.
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     BookCover(
@@ -272,10 +352,20 @@ fun BookDetailScreen(
                         cornerRadius = 16,
                         showProgress = false,
                         fallbackUrl = vm.fallbackCoverUrl(book),
+                        offlineCoverUrl = vm.offlineCoverUrl(book),
                         downloaded = downloadStates[book.id]?.isDone == true,
                     )
                     Spacer(Modifier.height(20.dp))
-                    Text(book.title, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+                    Text(book.title, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center, modifier = Modifier.screenTitle())
+                    book.displaySubtitle?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
                     if (book.authors.isNotEmpty()) {
                         Text(
                             book.authors.joinToString(", "),
@@ -346,17 +436,9 @@ fun BookDetailScreen(
                             Text(if (isCurrent) "Open player" else if ((progress ?: 0.0) > 0) "Continue" else "Listen")
                         }
                     } else {
-                        val pageFormat = PageFormat.entries.firstOrNull { book.primaryFileType == it.bookType || book.fileIdFor(it) != null }
-                        val hasEpub = book.primaryFileType == "EPUB" || book.files.any { it.bookType == "EPUB" }
-                        val epubFile = book.files.firstOrNull { it.bookType == "EPUB" } ?: book.files.firstOrNull { it.bookType == "FB2" }
-                        if (hasEpub || epubFile != null) {
-                            Button(onClick = { onOpenEpub(epubFile?.id) }, colors = ctaColors, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                                Icon(Icons.AutoMirrored.Rounded.MenuBook, null)
-                                Spacer(Modifier.width(8.dp))
-                                Text(if ((progress ?: 0.0) > 0) "Continue reading" else "Read")
-                            }
-                        } else if (pageFormat != null) {
-                            Button(onClick = { onOpenReader(pageFormat) }, colors = ctaColors, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                        val target = remember(book, downloadStates[book.id]?.isDone) { vm.downloads.readingTarget(book) }
+                        if (target != null) {
+                            Button(onClick = { onRead(target) }, colors = ctaColors, modifier = Modifier.fillMaxWidth().height(52.dp)) {
                                 Icon(Icons.AutoMirrored.Rounded.MenuBook, null)
                                 Spacer(Modifier.width(8.dp))
                                 Text(if ((progress ?: 0.0) > 0) "Continue reading" else "Read")
@@ -369,7 +451,7 @@ fun BookDetailScreen(
                                 colors = ctaColors,
                                 modifier = Modifier.fillMaxWidth().height(52.dp),
                             ) {
-                                Icon(Icons.Rounded.OpenInNew, null)
+                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, null)
                                 Spacer(Modifier.width(8.dp))
                                 Text(if (opening != null) "Fetching…" else "Open with another app")
                             }
@@ -380,6 +462,19 @@ fun BookDetailScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                             )
+                        }
+                    }
+                    val kindleFile = (remember(book, downloadStates[book.id]?.isDone) { vm.downloads.readingTarget(book) } as? ReadingTarget.Ebook)?.let { t -> book.files.firstOrNull { it.id == t.fileId && it.isKindle } }
+                    if (kindleFile != null) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { vm.openWith(book, kindleFile) },
+                            enabled = opening == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.OpenInNew, null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (opening != null) "Fetching…" else "Open with another app")
                         }
                     }
                     // Audio, ebooks and comics alike can be kept on the device.
@@ -398,7 +493,9 @@ fun BookDetailScreen(
                             dl.isActive -> OutlinedButton(onClick = { vm.downloads.cancel(book.id) }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Rounded.Close, null)
                                 Spacer(Modifier.width(8.dp))
-                                Text(if (dl.status == DownloadStatus.QUEUED) "Waiting… · Cancel" else "Downloading ${(dl.fraction * 100).toInt()}% · Cancel")
+                                val label = if (dl.status == DownloadStatus.QUEUED) "Waiting…"
+                                else downloadPercent(dl.fraction)?.let { "Downloading $it%" } ?: "Downloading…"
+                                Text("$label · Cancel")
                             }
                             else -> OutlinedButton(onClick = { removeConfirm = dl.bytes }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Rounded.DownloadDone, null)
@@ -436,9 +533,10 @@ fun BookDetailScreen(
                                     if (i > 0) HorizontalDivider()
                                     FileRow(
                                         file = file,
+                                        reads = book.reads(file),
                                         busy = opening == file.id,
                                         onOpen = {
-                                            when (file.reader) {
+                                            when (file.reader.takeIf { book.reads(file) }) {
                                                 FileReader.AUDIO -> { vm.play(book.id); onOpenPlayer() }
                                                 FileReader.EPUB -> onOpenEpub(file.id)
                                                 FileReader.PDF -> onOpenReader(PageFormat.PDF)
@@ -446,6 +544,7 @@ fun BookDetailScreen(
                                                 null -> vm.openWith(book, file)
                                             }
                                         },
+                                        onOpenWith = { vm.openWith(book, file) },
                                     )
                                 }
                             }
@@ -489,21 +588,33 @@ fun BookDetailScreen(
                         }
                     }
                 }
+                if (online && moreLikeThis.isNotEmpty()) {
+                    Spacer(Modifier.height(16.dp))
+                    // The label pads itself by 16; 8 more lines it up with the page's margins.
+                    SectionLabel("More like this", Modifier.padding(horizontal = 8.dp))
+                    BookRow(
+                        moreLikeThis,
+                        coverUrl = vm::coverUrl,
+                        onOpen = onOpenBook,
+                        fallbackUrl = vm::fallbackCoverUrl,
+                        offlineCoverUrl = vm::offlineCoverUrl,
+                        downloadedIds = downloadStates.filterValues { it.isDone }.keys,
+                        horizontalPadding = 24.dp,
+                    )
+                }
+                }
                 }
             }
         }
     }
     message?.let {
-        Snackbar(
-            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
-            action = { TextButton(onClick = vm::clearMessage) { Text("OK") } },
-        ) { Text(it) }
+        MessageSnackbar(it, onDismiss = vm::clearMessage, modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp))
     }
     }
 }
 
 @Composable
-private fun FileRow(file: BookFile, busy: Boolean, onOpen: () -> Unit) {
+private fun FileRow(file: BookFile, reads: Boolean, busy: Boolean, onOpen: () -> Unit, onOpenWith: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -521,12 +632,15 @@ private fun FileRow(file: BookFile, busy: Boolean, onOpen: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        if (reads && file.isKindle) {
+            TextButton(onClick = onOpenWith, enabled = !busy) { Text("Open with…") }
+        }
         TextButton(onClick = onOpen, enabled = !busy) {
             Text(
                 when {
                     busy -> "Fetching…"
-                    file.reader == FileReader.AUDIO -> "Listen"
-                    file.reader != null -> "Read"
+                    reads && file.reader == FileReader.AUDIO -> "Listen"
+                    reads -> "Read"
                     else -> "Open with…"
                 },
             )
@@ -535,7 +649,6 @@ private fun FileRow(file: BookFile, busy: Boolean, onOpen: () -> Unit) {
 }
 
 private fun noReaderExplainer(type: String?): String = when (type) {
-    "MOBI", "AZW3" -> "GrimReader has no $type reader yet. Open it with another app, or ask your server admin to add an EPUB copy of this book."
     null -> "This book has no readable file."
     else -> "GrimReader has no $type reader yet. Open it with another app instead."
 }

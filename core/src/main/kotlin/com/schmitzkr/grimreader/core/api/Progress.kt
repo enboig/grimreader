@@ -73,10 +73,21 @@ fun parseAudiobookProgress(body: JsonObject, json: Json): AudiobookProgress? {
     return runCatching { json.decodeFromJsonElement(AudiobookProgress.serializer(), node) }.getOrNull()
 }
 
+/** A place without a CFI still counts once it is past the start: see [EpubProgress.cfi]. */
 fun parseEpubProgress(body: JsonObject, json: Json): EpubProgress? {
     val node = body["epubProgress"] as? JsonObject ?: return null
-    if (node["cfi"] == null || node["cfi"] is JsonNull) return null
     return runCatching { json.decodeFromJsonElement(EpubProgress.serializer(), node) }.getOrNull()
+        ?.takeIf { it.cfi != null || it.percentage > 0 }
+}
+
+/**
+ * True when a `/progress` answer says the book was read but not where: the
+ * server leaves `epubProgress` out when it has no CFI, as after a Kobo sync.
+ */
+internal fun lacksEpubPlace(body: JsonObject): Boolean {
+    val cfi = (body["epubProgress"] as? JsonObject)?.get("cfi")
+    val read = (body["readProgress"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 0.0
+    return (cfi == null || cfi is JsonNull) && read > 0
 }
 
 fun parsePageProgress(body: JsonObject, format: PageFormat, json: Json): PageProgress? {
@@ -84,6 +95,15 @@ fun parsePageProgress(body: JsonObject, format: PageFormat, json: Json): PagePro
     if (node["page"] == null || node["page"] is JsonNull) return null
     return runCatching { json.decodeFromJsonElement(PageProgress.serializer(), node) }.getOrNull()
 }
+
+/** Reads the 0–100 progress percentage from a stored [LocalProgress] body, whatever its kind. */
+fun parseProgressPercentage(kind: String, body: JsonObject, json: Json): Double? = when (kind) {
+    "audiobook" -> parseAudiobookProgress(body, json)?.percentage
+    "epub" -> parseEpubProgress(body, json)?.percentage
+    "cbx" -> parsePageProgress(body, PageFormat.CBX, json)?.percentage
+    "pdf" -> parsePageProgress(body, PageFormat.PDF, json)?.percentage
+    else -> null
+} ?: (body.obj("fileProgress")?.get("progressPercent") as? JsonPrimitive)?.content?.toDoubleOrNull()
 
 /**
  * The Continue Reading/Listening order: books with a recorded last-read

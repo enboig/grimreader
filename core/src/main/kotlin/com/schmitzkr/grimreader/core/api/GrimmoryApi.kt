@@ -5,18 +5,26 @@ import com.schmitzkr.grimreader.core.model.AudiobookInfo
 import com.schmitzkr.grimreader.core.model.AuthTokens
 import com.schmitzkr.grimreader.core.model.Book
 import com.schmitzkr.grimreader.core.model.Bookmark
+import com.schmitzkr.grimreader.core.model.BrowsePage
+import com.schmitzkr.grimreader.core.model.ComicPageSize
 import com.schmitzkr.grimreader.core.model.CurrentUser
+import com.schmitzkr.grimreader.core.model.FacetGroups
 import com.schmitzkr.grimreader.core.model.FilterOptions
+import com.schmitzkr.grimreader.core.model.HealthcheckResponse
+import com.schmitzkr.grimreader.core.model.Highlight
 import com.schmitzkr.grimreader.core.model.Library
 import com.schmitzkr.grimreader.core.model.MagicShelf
 import com.schmitzkr.grimreader.core.model.PageResponse
 import com.schmitzkr.grimreader.core.model.PublicSettings
 import com.schmitzkr.grimreader.core.model.Series
+import com.schmitzkr.grimreader.core.model.ServerBook
 import com.schmitzkr.grimreader.core.model.Shelf
 import kotlinx.serialization.Serializable
 import com.schmitzkr.grimreader.core.stats.ListeningCompletion
 import com.schmitzkr.grimreader.core.stats.ListeningDay
 import com.schmitzkr.grimreader.core.stats.ReadingStreak
+import com.schmitzkr.grimreader.core.stats.StatsDays
+import com.schmitzkr.grimreader.core.stats.StatsWeek
 import com.schmitzkr.grimreader.core.stats.WeekTimelineEntry
 import kotlinx.serialization.json.JsonObject
 import okhttp3.ResponseBody
@@ -59,6 +67,10 @@ interface GrimmoryApi {
     @GET("public-settings")
     suspend fun publicSettings(): PublicSettings
 
+    /** Answers signed out too, and names the server's version. */
+    @GET("healthcheck")
+    suspend fun healthcheck(): HealthcheckResponse
+
     @GET("users/me")
     suspend fun currentUser(): CurrentUser
 
@@ -67,17 +79,82 @@ interface GrimmoryApi {
     @GET("libraries")
     suspend fun libraries(): List<Library>
 
+    /**
+     * Books a page at a time, 100 at most, on 3.6.0 and later. [sort] is
+     * comma-separated keys, `-` in front for descending. Build [facet] with
+     * [facets]: values of one key are alternatives, different keys must all
+     * match. [query] searches titles, subtitles, series, authors, genres,
+     * tags and ISBNs.
+     */
+    @GET("books/page")
+    suspend fun booksPage(
+        @Query("facet") facet: List<String>? = null,
+        @Query("sort") sort: String? = null,
+        @Query("query") query: String? = null,
+        @Query("page") page: Int = 0,
+        @Query("size") size: Int = BROWSE_PAGE_SIZE,
+        /** One book for each series: its first, with the ids of them all. */
+        @Query("collapse_series") collapseSeries: Boolean? = null,
+    ): BrowsePage<ServerBook>
+
+    /** The values of one filter among the books matching [facet]. Only the named ones, such as `series`, come in pages. */
+    @GET("books/facets/{name}")
+    suspend fun bookFacet(
+        @Path("name") name: String,
+        @Query("facet") facet: List<String>? = null,
+        @Query("page") page: Int = 0,
+        @Query("size") size: Int = BROWSE_PAGE_SIZE,
+    ): FacetGroups
+
+    @GET("authors/page")
+    suspend fun authorsPage(
+        @Query("sort") sort: String,
+        @Query("page") page: Int = 0,
+        @Query("size") size: Int = BROWSE_PAGE_SIZE,
+    ): BrowsePage<Author>
+
+    /** Without the book count and photo flag, which only the list has. */
+    @GET("authors/{id}")
+    suspend fun serverAuthor(@Path("id") id: Long): Author
+
+    @GET("shelves")
+    suspend fun serverShelves(): List<Shelf>
+
+    /** The one route outside `/api/v1`. */
+    @GET("../magic-shelves")
+    suspend fun serverMagicShelves(): List<MagicShelf>
+
+    /** One book, on 3.6.0 and later. The description is left out unless asked for. */
+    @GET("books/{id}")
+    suspend fun serverBook(@Path("id") id: Long, @Query("withDescription") withDescription: Boolean = true): ServerBook
+
+    /** The same answer unparsed, for the ebook position `app/books/{id}/progress` leaves out. */
+    @GET("books/{id}")
+    suspend fun serverBookJson(@Path("id") id: Long): JsonObject
+
+    /** Read through [GrimmoryClient.recommendedBooks]: the shape depends on the server's version. [limit] is 25 at most. */
+    @GET("books/{id}/recommendations")
+    suspend fun recommendations(@Path("id") id: Long, @Query("limit") limit: Int = 25): List<JsonObject>
+
+    /** An unknown status is accepted and clears the book's current one, so only send names the server has. */
+    @POST("books/status")
+    suspend fun updateBookStatus(@Body body: BookStatusRequest): Response<Unit>
+
+    @PUT("books/personal-rating")
+    suspend fun updateBookRating(@Body body: BookRatingRequest): Response<Unit>
+
     @GET("app/books")
     suspend fun books(
         @Query("libraryId") libraryId: Long? = null,
         @Query("page") page: Int = 0,
-        @Query("size") size: Int = 100,
+        @Query("size") size: Int = APP_PAGE_SIZE,
         @Query("sort") sort: String? = null,
         @Query("dir") dir: String? = null,
         @Query("authors") authors: List<String>? = null,
         @Query("fileType") fileType: String? = null,
         @Query("status") status: String? = null,
         @Query("shelfId") shelfId: Long? = null,
+        @Query("magicShelfId") magicShelfId: Long? = null,
     ): PageResponse<Book>
 
     @GET("app/books/search")
@@ -126,25 +203,33 @@ interface GrimmoryApi {
     @GET("cbx/{id}/pages")
     suspend fun comicPages(@Path("id") id: Long): List<Int>
 
+    /** Every page's size. The first call for a book can be slow, as the server opens each page; 3.0.0 or later. */
+    @GET("cbx/{id}/page-dimensions")
+    suspend fun comicPageSizes(@Path("id") id: Long): List<ComicPageSize>
+
     // ── Browse ────────────────────────────────────────────────────────────
 
     @GET("app/series")
     suspend fun series(
         @Query("page") page: Int = 0,
-        @Query("size") size: Int = 100,
+        @Query("size") size: Int = APP_PAGE_SIZE,
+        @Query("sort") sort: String? = null,
+        @Query("dir") dir: String? = null,
     ): PageResponse<Series>
 
     @GET("app/series/{name}/books")
     suspend fun seriesBooks(
         @Path("name") name: String,
         @Query("page") page: Int = 0,
-        @Query("size") size: Int = 100,
+        @Query("size") size: Int = APP_PAGE_SIZE,
+        @Query("sort") sort: String? = null,
+        @Query("dir") dir: String? = null,
     ): PageResponse<Book>
 
     @GET("app/authors")
     suspend fun authors(
         @Query("page") page: Int = 0,
-        @Query("size") size: Int = 100,
+        @Query("size") size: Int = APP_PAGE_SIZE,
     ): PageResponse<Author>
 
     @GET("app/authors/{id}")
@@ -160,7 +245,7 @@ interface GrimmoryApi {
     suspend fun magicShelfBooks(
         @Path("id") id: Long,
         @Query("page") page: Int = 0,
-        @Query("size") size: Int = 100,
+        @Query("size") size: Int = APP_PAGE_SIZE,
     ): PageResponse<Book>
 
     // ── Bookmarks ─────────────────────────────────────────────────────────
@@ -176,6 +261,20 @@ interface GrimmoryApi {
 
     @DELETE("bookmarks/{id}")
     suspend fun deleteBookmark(@Path("id") id: Long): Response<Unit>
+
+    // ── Highlights ────────────────────────────────────────────────────────
+
+    @GET("annotations/book/{id}")
+    suspend fun highlights(@Path("id") bookId: Long): List<Highlight>
+
+    @POST("annotations")
+    suspend fun createHighlight(@Body body: JsonObject): Highlight
+
+    @PUT("annotations/{id}")
+    suspend fun updateHighlight(@Path("id") id: Long, @Body body: JsonObject): Highlight
+
+    @DELETE("annotations/{id}")
+    suspend fun deleteHighlight(@Path("id") id: Long): Response<Unit>
 
     // ── Email ─────────────────────────────────────────────────────────────
 
@@ -194,6 +293,16 @@ interface GrimmoryApi {
 
     @POST("reading-sessions")
     suspend fun createReadingSession(@Body body: JsonObject): Response<Unit>
+
+    /** [tz] is an IANA zone, whose days and weeks are counted. */
+    @GET("stats/reading/days")
+    suspend fun statsDays(@Query("year") year: Int, @Query("tz") tz: String): StatsDays
+
+    /** [week] is an ISO week, `2026-W51`. */
+    @GET("stats/reading/week")
+    suspend fun statsWeek(@Query("week") week: String, @Query("tz") tz: String): StatsWeek
+
+    // The `user-stats` routes are deprecated from 3.6.0 and only for servers before it.
 
     @GET("user-stats/reading/streak")
     suspend fun readingStreak(): ReadingStreak
@@ -242,3 +351,9 @@ data class StatusRequest(val status: String)
 
 @Serializable
 data class RatingRequest(val rating: Int)
+
+@Serializable
+data class BookStatusRequest(val bookIds: List<Long>, val status: String)
+
+@Serializable
+data class BookRatingRequest(val ids: List<Long>, val rating: Int)

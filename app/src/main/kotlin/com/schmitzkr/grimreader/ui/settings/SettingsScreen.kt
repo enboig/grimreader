@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -39,12 +41,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -60,13 +60,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.schmitzkr.grimreader.BuildConfig
 import com.schmitzkr.grimreader.data.AuthRepository
 import com.schmitzkr.grimreader.data.DownloadManager
+import com.schmitzkr.grimreader.data.NetworkMonitor
 import com.schmitzkr.grimreader.ui.formatBytes
 import com.schmitzkr.grimreader.data.Settings
 import com.schmitzkr.grimreader.data.ThemeMode
@@ -79,11 +80,17 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.runtime.LaunchedEffect
 import com.schmitzkr.grimreader.ui.adaptive.ReadableWidth
+import com.schmitzkr.grimreader.ui.components.BusyIndicator
 import com.schmitzkr.grimreader.ui.components.GrimCard
 import com.schmitzkr.grimreader.ui.components.ReaperArt
 import com.schmitzkr.grimreader.ui.components.SectionLabel
+import com.schmitzkr.grimreader.ui.components.TransferProgressIndicator
+import com.schmitzkr.grimreader.ui.components.downloadPercent
 import com.schmitzkr.grimreader.ui.theme.Accent
+import com.schmitzkr.grimreader.ui.theme.isDarkTheme
 import com.schmitzkr.grimreader.ui.theme.onColorFor
+import com.schmitzkr.grimreader.ui.theme.resolveColor
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
@@ -96,9 +103,11 @@ class SettingsViewModel @Inject constructor(
     private val settings: Settings,
     private val updates: UpdateRepository,
     downloads: DownloadManager,
+    private val network: NetworkMonitor,
 ) : ViewModel() {
     val downloadStates = downloads.state
     val user = auth.currentUser
+    val online = network.isOnline
     val latestRelease = updates.latest
     val updateState = updates.state
 
@@ -107,7 +116,9 @@ class SettingsViewModel @Inject constructor(
     fun installUpdate(release: Release) = viewModelScope.launch { updates.install(release) }
 
     /** The What's New sheet needs the latest release even when no check was due. */
-    fun ensureLatestKnown() = viewModelScope.launch { if (updates.latest.value == null) updates.check() }
+    fun ensureLatestKnown() = viewModelScope.launch {
+        if (updates.latest.value == null && network.isOnline.value) updates.check()
+    }
     val serverUrl = settings.serverUrl.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val themeMode = settings.themeMode.stateIn(viewModelScope, SharingStarted.Eagerly, ThemeMode.SYSTEM)
     val accent = settings.accent.stateIn(viewModelScope, SharingStarted.Eagerly, "violet")
@@ -119,6 +130,7 @@ class SettingsViewModel @Inject constructor(
     val keepScreenOn = settings.keepScreenOn.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val homeUpNext = settings.homeUpNext.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val homeRecentlyFinished = settings.homeRecentlyFinished.stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    val showDownloadsTab = settings.showDownloadsTab.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     fun setThemeMode(mode: ThemeMode) = viewModelScope.launch { settings.setThemeMode(mode) }
     fun setAccent(accent: Accent) = viewModelScope.launch { settings.setAccent(accent.name.lowercase()) }
@@ -130,6 +142,7 @@ class SettingsViewModel @Inject constructor(
     fun setKeepScreenOn(on: Boolean) = viewModelScope.launch { settings.setKeepScreenOn(on) }
     fun setHomeUpNext(on: Boolean) = viewModelScope.launch { settings.setHomeUpNext(on) }
     fun setHomeRecentlyFinished(on: Boolean) = viewModelScope.launch { settings.setHomeRecentlyFinished(on) }
+    fun setShowDownloadsTab(on: Boolean) = viewModelScope.launch { settings.setShowDownloadsTab(on) }
     fun signOut() = viewModelScope.launch { auth.signOut() }
     fun changeServer() = viewModelScope.launch { auth.changeServer() }
 }
@@ -138,6 +151,7 @@ class SettingsViewModel @Inject constructor(
 @Composable
 fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: SettingsViewModel = hiltViewModel()) {
     val user by vm.user.collectAsStateWithLifecycle()
+    val online by vm.online.collectAsStateWithLifecycle()
     val serverUrl by vm.serverUrl.collectAsStateWithLifecycle()
     val themeMode by vm.themeMode.collectAsStateWithLifecycle()
     val accent by vm.accent.collectAsStateWithLifecycle()
@@ -149,6 +163,7 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
     val keepScreenOn by vm.keepScreenOn.collectAsStateWithLifecycle()
     val homeUpNext by vm.homeUpNext.collectAsStateWithLifecycle()
     val homeRecentlyFinished by vm.homeRecentlyFinished.collectAsStateWithLifecycle()
+    val showDownloadsTab by vm.showDownloadsTab.collectAsStateWithLifecycle()
     var confirm by remember { mutableStateOf<String?>(null) }
     var whatsNew by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -159,7 +174,7 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
         Modifier.fillMaxSize().statusBarsPadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 160.dp),
     ) {
-        item { Text("Settings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(bottom = 8.dp)) }
+        item { Text("Settings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(bottom = 8.dp).screenTitle()) }
 
         item { SectionLabel("Account", Modifier.padding(0.dp)) }
         item {
@@ -171,7 +186,7 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                             user?.username?.takeIf { it != user?.displayName },
                             user?.email,
                             if (user?.signedInWithSso == true) "Signed in with SSO" else null,
-                        ).joinToString(" · ").ifEmpty { "Loading account…" },
+                        ).joinToString(" · ").ifEmpty { if (online) "Loading account…" else "Offline" },
                     )
                     HorizontalDivider()
                     Item(title = "Server", subtitle = serverUrl ?: "Not set")
@@ -196,20 +211,51 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                         }
                     }
                     Text("Accent", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
-                    Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Accent.entries.forEach { option ->
-                            val selected = option.name.equals(accent, ignoreCase = true)
+                    val supportsSystemAccent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    val savedAccent = Accent.byName(accent)
+                    val selectedAccent = if (savedAccent == Accent.SYSTEM && !supportsSystemAccent) Accent.VIOLET else savedAccent
+                    val accentOptions = Accent.entries.filter { supportsSystemAccent || it != Accent.SYSTEM }
+                    val dark = themeMode.isDarkTheme()
+                    val dividerThickness = 2.dp
+                    val dividerPadding = 6.dp
+                    val dividerWidth = if (supportsSystemAccent) dividerThickness + dividerPadding * 2 else 0.dp
+                    Row(
+                        Modifier
+                            .widthIn(max = 48.dp * accentOptions.size + dividerWidth)
+                            .fillMaxWidth()
+                            .selectableGroup(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        accentOptions.forEach { option ->
+                            val selected = option == selectedAccent
+                            val color = option.resolveColor(dark)
                             Box(
                                 Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .size(36.dp)
-                                    .background(option.color, CircleShape)
-                                    .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape) else Modifier)
+                                    .weight(1f)
+                                    .height(48.dp)
                                     .selectable(selected = selected, role = Role.RadioButton) { vm.setAccent(option) }
                                     .semantics { contentDescription = option.label },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (selected) Icon(Icons.Rounded.Check, null, tint = onColorFor(option.color), modifier = Modifier.size(18.dp))
+                                Box(
+                                    Modifier
+                                        .padding(horizontal = 2.dp)
+                                        .widthIn(max = 36.dp)
+                                        .aspectRatio(1f)
+                                        .background(color, CircleShape)
+                                        .then(if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.onSurface, CircleShape) else Modifier),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) Icon(Icons.Rounded.Check, null, tint = onColorFor(color), modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            if (option == Accent.SYSTEM) {
+                                Spacer(
+                                    Modifier
+                                        .padding(horizontal = dividerPadding)
+                                        .size(width = dividerThickness, height = 28.dp)
+                                        .background(MaterialTheme.colorScheme.onSurfaceVariant),
+                                )
                             }
                         }
                     }
@@ -223,12 +269,23 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
             val downloads by vm.downloadStates.collectAsStateWithLifecycle()
             val done = downloads.values.filter { it.isDone }
             GrimCard(Modifier.fillMaxWidth()) {
-                Item(
-                    "Downloads",
-                    if (done.isEmpty()) "Nothing on this device yet"
-                    else "${done.size} book${if (done.size == 1) "" else "s"} · ${formatBytes(done.sumOf { it.bytes })}",
-                    onOpenDownloads,
-                )
+                Column {
+                    Item(
+                        "Downloads",
+                        if (done.isEmpty()) "Nothing on this device yet"
+                        else "${done.size} book${if (done.size == 1) "" else "s"} · ${formatBytes(done.sumOf { it.bytes })}",
+                        onOpenDownloads,
+                    )
+                    HorizontalDivider()
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        ToggleRow(
+                            "Show Downloads in navigation bar",
+                            "Add a Downloads tab to the bottom bar",
+                            showDownloadsTab,
+                            vm::setShowDownloadsTab,
+                        )
+                    }
+                }
             }
         }
 
@@ -311,7 +368,10 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                             Text(
                                 when {
                                     u is UpdateState.Available -> "${u.release.version} is available · what's new"
-                                    u is UpdateState.Downloading -> "Downloading ${u.release.version}… ${(u.fraction * 100).toInt()}%"
+                                    u is UpdateState.Downloading -> {
+                                        val percent = downloadPercent(u.fraction)?.let { " $it%" }.orEmpty()
+                                        "Downloading ${u.release.version}…$percent"
+                                    }
                                     u is UpdateState.Failed -> "Update failed: ${u.message}"
                                     u is UpdateState.Checking -> "Checking for updates…"
                                     latest != null -> "Up to date · what's new"
@@ -323,7 +383,8 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                         trailingContent = {
                             when (u) {
                                 is UpdateState.Available -> Button(onClick = { vm.installUpdate(u.release) }) { Text("Update") }
-                                is UpdateState.Downloading, UpdateState.Checking -> Unit
+                                is UpdateState.Downloading -> Unit
+                                UpdateState.Checking -> BusyIndicator(Modifier.size(24.dp), description = "Checking for updates")
                                 is UpdateState.Failed -> TextButton(onClick = vm::checkForUpdates) { Text("Retry") }
                                 else -> TextButton(onClick = vm::checkForUpdates) { Text("Check") }
                             }
@@ -332,10 +393,9 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                         modifier = Modifier.clickable { whatsNew = true },
                     )
                     if (u is UpdateState.Downloading) {
-                        LinearProgressIndicator(
-                            progress = { u.fraction },
+                        TransferProgressIndicator(
+                            progress = u.fraction,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).height(4.dp),
-                            drawStopIndicator = {},
                         )
                     }
                     HorizontalDivider()
@@ -469,7 +529,7 @@ private fun ToggleRow(title: String, subtitle: String, value: Boolean, onChange:
         Modifier.fillMaxWidth().toggleable(value = value, role = Role.Switch, onValueChange = onChange).padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(end = 16.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }

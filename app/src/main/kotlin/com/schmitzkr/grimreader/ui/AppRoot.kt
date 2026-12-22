@@ -1,7 +1,11 @@
 package com.schmitzkr.grimreader.ui
 
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.AnimatedContentTransitionScope.SlideDirection
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -24,7 +28,6 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.SwipeToDismissBox
@@ -42,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -54,6 +58,7 @@ import androidx.navigation.navArgument
 import com.schmitzkr.grimreader.data.AppState
 import com.schmitzkr.grimreader.ui.auth.LoginScreen
 import com.schmitzkr.grimreader.ui.book.BookDetailScreen
+import com.schmitzkr.grimreader.ui.components.BusyIndicator
 import com.schmitzkr.grimreader.ui.components.FloatingNavBar
 import com.schmitzkr.grimreader.ui.components.NavItem
 import com.schmitzkr.grimreader.ui.home.HomeScreen
@@ -73,8 +78,11 @@ import com.schmitzkr.grimreader.ui.search.SearchScreen
 import com.schmitzkr.grimreader.ui.reader.EpubReaderScreen
 import com.schmitzkr.grimreader.ui.reader.PageReaderScreen
 import com.schmitzkr.grimreader.core.model.PageFormat
+import com.schmitzkr.grimreader.core.model.ReadingTarget
 import android.net.Uri
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Explore
 import androidx.hilt.navigation.compose.hiltViewModel
 
@@ -103,8 +111,15 @@ object Routes {
     const val DOWNLOADS = "downloads"
     const val EPUB = "epub/{id}?file={file}"
     fun epub(id: Long, fileId: Long? = null) = "epub/$id" + (fileId?.let { "?file=$it" } ?: "")
-    const val READER = "reader/{format}/{id}"
-    fun reader(format: PageFormat, id: Long) = "reader/${format.name.lowercase()}/$id"
+    const val READER = "reader/{format}/{id}?start={start}"
+    /** [fromStart] opens at the first page whatever the saved place. */
+    fun reader(format: PageFormat, id: Long, fromStart: Boolean = false) =
+        "reader/${format.name.lowercase()}/$id" + if (fromStart) "?start=true" else ""
+
+    fun reading(id: Long, target: ReadingTarget) = when (target) {
+        is ReadingTarget.Ebook -> epub(id, target.fileId)
+        is ReadingTarget.Pages -> reader(target.format, id)
+    }
 }
 
 /** Picks the screen from the auth state; everything signed-in lives in [MainShell]. */
@@ -114,7 +129,7 @@ fun AppRoot(vm: RootViewModel) {
     Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         when (val s = state) {
             AppState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                BusyIndicator()
             }
             AppState.NeedsServer -> ServerUrlScreen()
             is AppState.SignedOut -> LoginScreen(sessionExpired = s.sessionExpired)
@@ -123,18 +138,28 @@ fun AppRoot(vm: RootViewModel) {
     }
 }
 
-private val tabs = listOf(
+private val baseTabs = listOf(
     NavItem(Routes.HOME, "Home", Icons.Outlined.Home, Icons.Rounded.Home),
     NavItem(Routes.LIBRARIES, "Libraries", Icons.Outlined.LibraryBooks, Icons.Rounded.LibraryBooks),
     NavItem(Routes.BROWSE, "Browse", Icons.Outlined.Explore, Icons.Rounded.Explore),
     NavItem(Routes.SETTINGS, "Settings", Icons.Outlined.Settings, Icons.Rounded.Settings),
 )
 
+private val downloadsTab = NavItem(Routes.DOWNLOADS, "Downloads", Icons.Outlined.CloudDownload, Icons.Rounded.CloudDownload)
+
 @Composable
 private fun MainShell(vm: RootViewModel) {
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val destination = backStack?.destination
+    val showDownloadsTab by vm.showDownloadsTab.collectAsStateWithLifecycle()
+    val tabs = remember(showDownloadsTab) {
+        if (showDownloadsTab) {
+            listOf(baseTabs[0], baseTabs[1], baseTabs[2], downloadsTab, baseTabs[3])
+        } else {
+            baseTabs
+        }
+    }
     val onTab = tabs.any { tab -> destination?.hierarchy?.any { it.route == tab.route } == true }
     val playback by vm.player.state.collectAsStateWithLifecycle()
     val updateAvailable by vm.updateAvailable.collectAsStateWithLifecycle()
@@ -149,12 +174,21 @@ private fun MainShell(vm: RootViewModel) {
             navController = nav,
             startDestination = Routes.HOME,
             modifier = Modifier.fillMaxSize(),
+            enterTransition = { enterPage(tabs, SlideDirection.Start) },
+            exitTransition = { exitPage(tabs, SlideDirection.Start) },
+            popEnterTransition = { enterPage(tabs, SlideDirection.End) },
+            popExitTransition = { exitPage(tabs, SlideDirection.End) },
+            predictivePopEnterTransition = { _ -> enterPage(tabs, SlideDirection.End) },
+            predictivePopExitTransition = { _ -> exitPage(tabs, SlideDirection.End) },
         ) {
             composable(Routes.HOME) {
                 HomeScreen(
                     onOpenBook = { nav.navigate(Routes.book(it)) },
                     onOpenSearch = { nav.navigate(Routes.SEARCH) },
                     onOpenMagicShelf = { nav.navigate(Routes.magicShelf(it)) },
+                    // singleTop: a double tap must not stack two players or readers.
+                    onOpenPlayer = { nav.navigate(Routes.PLAYER) { launchSingleTop = true } },
+                    onRead = { id, target -> nav.navigate(Routes.reading(id, target)) { launchSingleTop = true } },
                 )
             }
             composable(Routes.BROWSE) {
@@ -163,6 +197,7 @@ private fun MainShell(vm: RootViewModel) {
                     onOpenAuthor = { nav.navigate(Routes.author(it)) },
                     onOpenShelf = { nav.navigate(Routes.shelf(it)) },
                     onOpenMagicShelf = { nav.navigate(Routes.magicShelf(it)) },
+                    onOpenDownloads = { if (showDownloadsTab) nav.navigateToTab(Routes.DOWNLOADS) else nav.navigate(Routes.DOWNLOADS) },
                 )
             }
             composable(Routes.SEARCH) {
@@ -176,6 +211,7 @@ private fun MainShell(vm: RootViewModel) {
                     onBack = { nav.popBackStack() },
                     onOpenBook = { nav.navigate(Routes.book(it)) },
                     vm = hiltViewModel(key = "series-$name"),
+                    showSubtitles = true,
                     start = { it.seriesBooks(name) },
                 )
             }
@@ -209,12 +245,21 @@ private fun MainShell(vm: RootViewModel) {
                     onOpenLibrary = { nav.navigate(Routes.library(it)) },
                     onOpenBook = { nav.navigate(Routes.book(it)) },
                     onOpenSearch = { nav.navigate(Routes.SEARCH) },
+                    onOpenDownloads = { if (showDownloadsTab) nav.navigateToTab(Routes.DOWNLOADS) else nav.navigate(Routes.DOWNLOADS) },
                 )
             }
             composable(Routes.SETTINGS) {
-                SettingsScreen(onOpenStats = { nav.navigate(Routes.STATS) }, onOpenDownloads = { nav.navigate(Routes.DOWNLOADS) })
+                SettingsScreen(
+                    onOpenStats = { nav.navigate(Routes.STATS) },
+                    onOpenDownloads = { if (showDownloadsTab) nav.navigateToTab(Routes.DOWNLOADS) else nav.navigate(Routes.DOWNLOADS) },
+                )
             }
-            composable(Routes.DOWNLOADS) { DownloadsScreen(onBack = { nav.popBackStack() }, onOpenBook = { nav.navigate(Routes.book(it)) }) }
+            composable(Routes.DOWNLOADS) {
+                DownloadsScreen(
+                    onBack = if (showDownloadsTab) null else ({ nav.popBackStack() }),
+                    onOpenBook = { nav.navigate(Routes.book(it)) },
+                )
+            }
             composable(Routes.STATS) { StatsScreen(onBack = { nav.popBackStack() }) }
             composable(
                 Routes.LIBRARY,
@@ -234,7 +279,9 @@ private fun MainShell(vm: RootViewModel) {
                 BookDetailScreen(
                     bookId = entry.arguments!!.getLong("id"),
                     onBack = { nav.popBackStack() },
+                    onOpenBook = { nav.navigate(Routes.book(it)) },
                     onOpenPlayer = { nav.navigate(Routes.PLAYER) },
+                    onRead = { target -> nav.navigate(Routes.reading(entry.arguments!!.getLong("id"), target)) },
                     onOpenReader = { format -> nav.navigate(Routes.reader(format, entry.arguments!!.getLong("id"))) },
                     onOpenEpub = { fileId -> nav.navigate(Routes.epub(entry.arguments!!.getLong("id"), fileId)) },
                 )
@@ -258,13 +305,22 @@ private fun MainShell(vm: RootViewModel) {
                 arguments = listOf(
                     navArgument("format") { type = NavType.StringType },
                     navArgument("id") { type = NavType.LongType },
+                    navArgument("start") { type = NavType.BoolType; defaultValue = false },
                 ),
             ) { entry ->
                 val format = PageFormat.valueOf(entry.arguments!!.getString("format")!!.uppercase())
                 PageReaderScreen(
                     bookId = entry.arguments!!.getLong("id"),
                     format = format,
+                    fromStart = entry.arguments!!.getBoolean("start"),
                     onBack = { nav.popBackStack() },
+                    // The next or previous comic in the series takes this reader's place,
+                    // so back still leads to wherever the first one was opened from.
+                    onOpenComic = { id, fromStart ->
+                        nav.navigate(Routes.reader(PageFormat.CBX, id, fromStart)) {
+                            popUpTo(Routes.READER) { inclusive = true }
+                        }
+                    },
                 )
             }
         }
@@ -328,6 +384,9 @@ private fun MainShell(vm: RootViewModel) {
                         destination?.hierarchy?.any { it.route == tab.route } == true
                     }?.route,
                     onSelect = { route -> nav.navigateToTab(route) },
+                    // The same cap as the mini player above it, so the bar
+                    // does not stretch across a tablet.
+                    modifier = Modifier.widthIn(max = 560.dp),
                 )
             }
             }
@@ -355,9 +414,41 @@ private fun MainShell(vm: RootViewModel) {
 }
 
 private fun NavHostController.navigateToTab(route: String) {
+    if (currentDestination?.route == route) return
     navigate(route) {
         popUpTo(graph.findStartDestination().id) { saveState = true }
         launchSingleTop = true
         restoreState = true
     }
 }
+
+private const val PageEnterMillis = 250
+private const val PageExitMillis = 200
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.pageDirection(
+    tabs: List<NavItem>,
+    fallback: SlideDirection,
+): SlideDirection {
+    val from = tabs.indexOfFirst { it.route == initialState.destination.route }
+    val to = tabs.indexOfFirst { it.route == targetState.destination.route }
+    // Tab order gives peer destinations a direction in both LTR and RTL layouts.
+    return when {
+        from < 0 || to < 0 || from == to -> fallback
+        to > from -> SlideDirection.Start
+        else -> SlideDirection.End
+    }
+}
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.enterPage(
+    tabs: List<NavItem>,
+    direction: SlideDirection,
+): EnterTransition =
+    slideIntoContainer(pageDirection(tabs, direction), tween(PageEnterMillis)) +
+        fadeIn(tween(PageEnterMillis))
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.exitPage(
+    tabs: List<NavItem>,
+    direction: SlideDirection,
+): ExitTransition =
+    slideOutOfContainer(pageDirection(tabs, direction), tween(PageExitMillis)) +
+        fadeOut(tween(PageExitMillis))

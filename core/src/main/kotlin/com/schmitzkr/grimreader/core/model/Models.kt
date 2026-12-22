@@ -78,6 +78,14 @@ data class Book(
             ?.toEpochMilli()
             ?.toString()
 
+    /** The subtitle when it adds something: null if blank or already said by the title or series. */
+    val displaySubtitle: String?
+        get() = subtitle?.trim()?.takeUnless {
+            it.isEmpty() ||
+                title.trim().endsWith(it, ignoreCase = true) ||
+                it.equals(seriesName?.trim(), ignoreCase = true)
+        }
+
     val normalizedReadProgress: Double? get() = readProgress?.let { it / 100 }
     val isFinished: Boolean get() = readStatus == "READ"
 
@@ -129,11 +137,14 @@ data class BookFile(
     val reader: FileReader?
         get() = when (bookType) {
             "AUDIOBOOK" -> FileReader.AUDIO
-            "EPUB", "FB2" -> FileReader.EPUB
+            "EPUB", "FB2", "AZW3", "MOBI" -> FileReader.EPUB
             "PDF" -> FileReader.PDF
             "CBX" -> FileReader.CBX
             else -> null
         }
+
+    /** Converted on the device with best effort, so another app may still do better, or be the only way. */
+    val isKindle: Boolean get() = bookType == "AZW3" || bookType == "MOBI"
 
     val displayName: String get() = fileName ?: (bookType ?: extension ?: "File")
 }
@@ -186,9 +197,14 @@ data class AudiobookProgress(
 
 @Serializable
 data class EpubProgress(
-    val cfi: String,
+    /** The exact place. Null when the last one came from a device that has none to give, such as a Kobo. */
+    val cfi: String?,
     /** 0–100. */
     val percentage: Double,
+    /** The chapter's file inside the book, sent by the server; only needed when there is no [cfi]. */
+    val href: String? = null,
+    /** 0–100 within the chapter at [href]. */
+    val contentSourceProgressPercent: Double? = null,
 )
 
 @Serializable
@@ -205,6 +221,7 @@ data class Series(
     val bookCount: Int,
     val authors: List<String> = emptyList(),
     val booksRead: Int = 0,
+    val latestAddedOn: String? = null,
     val coverBooks: List<SeriesCoverBook> = emptyList(),
 )
 
@@ -231,6 +248,24 @@ data class Bookmark(
     val createdAt: String? = null,
 )
 
+/** One of the user's highlights in a book (the server's `Annotation`), with an optional note. */
+@Serializable
+data class Highlight(
+    val id: Long,
+    val bookId: Long,
+    /** A CFI range, shared with the web reader. */
+    val cfi: String? = null,
+    val text: String = "",
+    val color: String? = null,
+    val note: String? = null,
+    val chapterTitle: String? = null,
+) {
+    /** A colour safe to hand to the page. */
+    val displayColor: String get() = color?.takeIf { HEX_COLOR.matches(it) } ?: "#FFFF00"
+}
+
+private val HEX_COLOR = Regex("#[0-9A-Fa-f]{6}")
+
 @Serializable
 data class Author(
     val id: Long,
@@ -255,7 +290,6 @@ data class MagicShelf(
     val name: String,
     val icon: String? = null,
     val iconType: String? = null,
-    val publicShelf: Boolean = false,
 )
 
 @Serializable

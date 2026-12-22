@@ -40,7 +40,6 @@ import androidx.compose.material.icons.rounded.Replay30
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilterChip
@@ -83,9 +82,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.schmitzkr.grimreader.playback.PlayerController
+import com.schmitzkr.grimreader.ui.components.BusyIndicator
 import com.schmitzkr.grimreader.ui.formatClock
 import com.schmitzkr.grimreader.ui.formatShort
 import com.schmitzkr.grimreader.ui.formatSpeed
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlin.math.roundToInt
 import javax.inject.Inject
@@ -129,6 +130,7 @@ fun PlayerScreen(onBack: () -> Unit, vm: PlayerViewModel = hiltViewModel()) {
             Text(
                 state.title,
                 style = MaterialTheme.typography.headlineMedium,
+                modifier = Modifier.screenTitle(),
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -171,7 +173,11 @@ fun PlayerScreen(onBack: () -> Unit, vm: PlayerViewModel = hiltViewModel()) {
                     shape = CircleShape,
                     colors = IconButtonDefaults.filledIconButtonColors(),
                 ) {
-                    if (state.loading) CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 3.dp, color = MaterialTheme.colorScheme.onPrimary)
+                    if (state.loading) BusyIndicator(
+                        Modifier.size(28.dp),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        description = "Buffering",
+                    )
                     else Icon(
                         if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                         if (state.playing) "Pause" else "Play",

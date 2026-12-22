@@ -8,11 +8,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -32,8 +32,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.schmitzkr.grimreader.data.AuthRepository
 import com.schmitzkr.grimreader.data.InsecureServerConfirmationRequired
+import com.schmitzkr.grimreader.ui.components.BusyIndicator
 import com.schmitzkr.grimreader.ui.components.ReaperArt
 import com.schmitzkr.grimreader.ui.friendlyError
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,7 +106,7 @@ fun ServerUrlScreen(vm: ServerUrlViewModel = hiltViewModel()) {
     ) {
         ReaperArt(112.dp)
         Spacer(Modifier.height(16.dp))
-        Text("GrimReader", style = MaterialTheme.typography.headlineMedium)
+        Text("GrimReader", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.screenTitle())
         Spacer(Modifier.height(4.dp))
         Text(
             "Enter the address of your Grimmory server.",
@@ -130,7 +132,11 @@ fun ServerUrlScreen(vm: ServerUrlViewModel = hiltViewModel()) {
             enabled = !busy && url.isNotBlank(),
             modifier = Modifier.fillMaxWidth().height(52.dp),
         ) {
-            if (busy) CircularProgressIndicator(Modifier.height(20.dp), strokeWidth = 2.dp)
+            if (busy) BusyIndicator(
+                Modifier.size(24.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                description = "Connecting to server",
+            )
             else Text("Continue")
         }
     }

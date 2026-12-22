@@ -41,16 +41,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
-import com.schmitzkr.grimreader.core.stats.ListeningCompletion
-import com.schmitzkr.grimreader.core.stats.ReadingStreak
+import com.schmitzkr.grimreader.core.stats.ReadingStats
 import com.schmitzkr.grimreader.core.stats.StreakDay
-import com.schmitzkr.grimreader.core.stats.WeekTimelineEntry
-import com.schmitzkr.grimreader.core.stats.WeekTotals
-import com.schmitzkr.grimreader.core.stats.lastSevenDays
-import com.schmitzkr.grimreader.core.stats.monthMinutes
 import com.schmitzkr.grimreader.core.stats.streakColumns
-import com.schmitzkr.grimreader.core.stats.timelineWeekOf
-import com.schmitzkr.grimreader.core.stats.weekTotals
 import com.schmitzkr.grimreader.data.StatsRepository
 import com.schmitzkr.grimreader.ui.adaptive.ReadableWidth
 import com.schmitzkr.grimreader.ui.components.EmptyState
@@ -60,37 +53,22 @@ import com.schmitzkr.grimreader.ui.components.LoadingState
 import com.schmitzkr.grimreader.ui.components.SectionLabel
 import com.schmitzkr.grimreader.ui.formatShort
 import com.schmitzkr.grimreader.ui.friendlyError
+import com.schmitzkr.grimreader.ui.components.screenTitle
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import retrofit2.HttpException
 import java.time.LocalDate
-import java.time.ZoneOffset
 import java.time.format.TextStyle
 import javax.inject.Inject
-
-data class StatsData(
-    val week: WeekTotals,
-    val weekBooks: List<WeekTimelineEntry>,
-    val streak: ReadingStreak,
-    val completion: ListeningCompletion,
-    val lastSeven: List<Pair<LocalDate, Long>>,
-    val monthMinutes: Long,
-)
 
 sealed interface StatsUiState {
     data object Loading : StatsUiState
     data object Forbidden : StatsUiState
     data class Error(val message: String) : StatsUiState
-    data class Ready(val data: StatsData) : StatsUiState
+    data class Ready(val data: ReadingStats) : StatsUiState
 }
 
-/**
- * Everything at once, in parallel. The server keys its weeks and months
- * to its own clock; the app asks in UTC, which is where its timestamps go.
- */
 @HiltViewModel
 class StatsViewModel @Inject constructor(private val stats: StatsRepository) : ViewModel() {
     val state = MutableStateFlow<StatsUiState>(StatsUiState.Loading)
@@ -100,30 +78,8 @@ class StatsViewModel @Inject constructor(private val stats: StatsRepository) : V
     fun load() {
         viewModelScope.launch {
             state.value = StatsUiState.Loading
-            runCatching {
-                val today = LocalDate.now(ZoneOffset.UTC)
-                val (year, week) = timelineWeekOf(today)
-                coroutineScope {
-                    val timeline = async { stats.weekTimeline(year, week) }
-                    val streak = async { stats.readingStreak() }
-                    val completion = async { stats.listeningCompletion() }
-                    val thisMonth = async { stats.listeningDays(today.year, today.monthValue) }
-                    val previous = today.minusMonths(1)
-                    val lastMonth = async {
-                        if (today.dayOfMonth <= 7) stats.listeningDays(previous.year, previous.monthValue) else emptyList()
-                    }
-                    val entries = timeline.await()
-                    val days = thisMonth.await() + lastMonth.await()
-                    StatsData(
-                        week = weekTotals(entries),
-                        weekBooks = entries.sortedByDescending { it.totalDurationSeconds },
-                        streak = streak.await(),
-                        completion = completion.await(),
-                        lastSeven = lastSevenDays(days, today),
-                        monthMinutes = monthMinutes(days, today),
-                    )
-                }
-            }.onSuccess { state.value = StatsUiState.Ready(it) }
+            runCatching { stats.load() }
+                .onSuccess { state.value = StatsUiState.Ready(it) }
                 .onFailure { e ->
                     state.value = if (e is HttpException && e.code() == 403) StatsUiState.Forbidden
                     else StatsUiState.Error(friendlyError(e))
@@ -139,7 +95,7 @@ fun StatsScreen(onBack: () -> Unit, vm: StatsViewModel = hiltViewModel()) {
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-            Text("Your stats", style = MaterialTheme.typography.headlineMedium)
+            Text("Your stats", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.screenTitle())
         }
         when (val s = state) {
             StatsUiState.Loading -> LoadingState()
@@ -155,7 +111,7 @@ fun StatsScreen(onBack: () -> Unit, vm: StatsViewModel = hiltViewModel()) {
 }
 
 @Composable
-private fun StatsBody(d: StatsData) {
+private fun StatsBody(d: ReadingStats) {
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 160.dp),
@@ -168,6 +124,15 @@ private fun StatsBody(d: StatsData) {
                     BigNumber("Listening", formatShort(d.week.listeningSeconds * 1000), Modifier.weight(1f))
                     BigNumber("Reading", formatShort(d.week.readingSeconds * 1000), Modifier.weight(1f))
                 }
+            }
+        }
+        if (d.partial) {
+            item {
+                Text(
+                    "A recent week had more than the 200 sessions the server lists, so some time is missing here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
