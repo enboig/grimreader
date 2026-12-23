@@ -56,4 +56,12 @@ class ComicOptionsTest {
         assertTrue(resolveComicOptions(ComicOptionLevel(), ComicOptionLevel(trim = true)).trim)
         assertFalse(resolveComicOptions(ComicOptionLevel(trim = false), ComicOptionLevel(trim = true)).trim)
     }
+
+    @Test fun `panels mode follows its level and never comes with webtoon`() {
+        assertFalse(resolveComicOptions(ComicOptionLevel(), null).panels)
+        assertTrue(resolveComicOptions(ComicOptionLevel(), ComicOptionLevel(panels = true)).panels)
+        assertFalse(resolveComicOptions(ComicOptionLevel(panels = false), ComicOptionLevel(panels = true)).panels)
+        // A book switched to webtoon in a series kept in panels mode reads as a strip.
+        assertFalse(resolveComicOptions(ComicOptionLevel(webtoon = true), ComicOptionLevel(panels = true)).panels)
+    }
 }

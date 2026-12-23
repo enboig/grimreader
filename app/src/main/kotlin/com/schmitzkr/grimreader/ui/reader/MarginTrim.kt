@@ -133,7 +133,7 @@ class TrimMarginsTransformation private constructor(private val sidesOnly: Boole
     }
 }
 
-private class BitmapLines(private val bitmap: Bitmap) : PixelLines {
+internal class BitmapLines(private val bitmap: Bitmap) : PixelLines {
     override val width: Int get() = bitmap.width
     override val height: Int get() = bitmap.height
     override fun row(y: Int, into: IntArray) = bitmap.getPixels(into, 0, width, 0, y, width, 1)

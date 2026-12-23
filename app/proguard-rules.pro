@@ -23,3 +23,8 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# onnxruntime's JNI looks its Java classes up by name (TensorInfo among them,
+# which nothing references directly); R8 would strip them and the panel
+# detector would abort in release builds only.
+-keep class ai.onnxruntime.** { *; }

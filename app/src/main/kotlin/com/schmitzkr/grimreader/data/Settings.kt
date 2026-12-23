@@ -8,12 +8,14 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.schmitzkr.grimreader.core.api.Session
 import com.schmitzkr.grimreader.core.api.SessionStore
+import com.schmitzkr.grimreader.core.panels.PanelModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -25,6 +27,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import java.security.GeneralSecurityException
 import java.time.Instant
 import javax.inject.Inject
@@ -112,7 +115,7 @@ class Settings internal constructor(private val context: Context, private val ci
 
     // ── Readers ───────────────────────────────────────────────────────────
 
-    // Comic options (direction, webtoon mode, fit, margin trim) per book or per series; see
+    // Comic options (direction, webtoon or panels mode, fit, margin trim) per book or per series; see
     // ComicOptions. The server's comic settings carry none of them, so they live
     // on the device. A book's keys are comic_<option>_<bookId>, the same the
     // direction always used; a series' are comic_series_<option>_<series key>.
@@ -126,6 +129,7 @@ class Settings internal constructor(private val context: Context, private val ci
         webtoon = this[bookBool("webtoon", bookId)],
         fit = this[bookFit(bookId)]?.let { n -> ComicFit.entries.firstOrNull { it.name == n } },
         trim = this[bookBool("trim", bookId)],
+        panels = this[bookBool("panels", bookId)],
     )
 
     private fun Preferences.seriesLevel(series: String) = ComicOptionLevel(
@@ -133,6 +137,7 @@ class Settings internal constructor(private val context: Context, private val ci
         webtoon = this[seriesBool("webtoon", series)],
         fit = this[seriesFit(series)]?.let { n -> ComicFit.entries.firstOrNull { it.name == n } },
         trim = this[seriesBool("trim", series)],
+        panels = this[seriesBool("panels", series)],
     )
 
     private fun MutablePreferences.write(bookId: Long, series: String?, perSeries: Boolean, change: ComicOptionLevel) {
@@ -141,6 +146,7 @@ class Settings internal constructor(private val context: Context, private val ci
         change.webtoon?.let { this[if (toSeries) seriesBool("webtoon", series!!) else bookBool("webtoon", bookId)] = it }
         change.fit?.let { this[if (toSeries) seriesFit(series!!) else bookFit(bookId)] = it.name }
         change.trim?.let { this[if (toSeries) seriesBool("trim", series!!) else bookBool("trim", bookId)] = it }
+        change.panels?.let { this[if (toSeries) seriesBool("panels", series!!) else bookBool("panels", bookId)] = it }
     }
 
     suspend fun comicOptions(bookId: Long, series: String?): ComicOptions {
@@ -158,12 +164,13 @@ class Settings internal constructor(private val context: Context, private val ci
      * follows the series from now on), or to the book alone.
      */
     suspend fun keepComicOptions(bookId: Long, series: String, perSeries: Boolean, current: ComicOptions) = store.edit { p ->
-        p.write(bookId, series, perSeries, ComicOptionLevel(current.rtl, current.webtoon, current.fit, current.trim))
+        p.write(bookId, series, perSeries, ComicOptionLevel(current.rtl, current.webtoon, current.fit, current.trim, current.panels))
         if (perSeries) {
             p.remove(bookBool("rtl", bookId))
             p.remove(bookBool("webtoon", bookId))
             p.remove(bookFit(bookId))
             p.remove(bookBool("trim", bookId))
+            p.remove(bookBool("panels", bookId))
         }
     }
 
@@ -182,6 +189,39 @@ class Settings internal constructor(private val context: Context, private val ci
     /** One night-mode preference shared by the readers. */
     suspend fun readerNight(): Boolean = store.data.first()[READER_NIGHT] ?: false
     suspend fun setReaderNight(on: Boolean) = store.edit { it[READER_NIGHT] = on }
+
+    // ── Panel detection ───────────────────────────────────────────────────
+
+    /** The downloaded model Panels mode runs; null for none. */
+    val activePanelModel: Flow<String?> = store.data.map { it[ACTIVE_PANEL_MODEL] }
+    suspend fun setActivePanelModel(id: String?) = store.edit { p ->
+        if (id == null) p.remove(ACTIVE_PANEL_MODEL) else p[ACTIVE_PANEL_MODEL] = id
+    }
+
+    /** A testing aid: draw the detected panels and their order over the page. */
+    val panelOutlines: Flow<Boolean> = store.data.map { it[PANEL_OUTLINES] ?: false }
+    suspend fun setPanelOutlines(on: Boolean) = store.edit { it[PANEL_OUTLINES] = on }
+
+    /** Thresholds the user moved away from a model's default, by model id. */
+    val panelThresholds: Flow<Map<String, Float>> = store.data.map { p ->
+        p.asMap().mapNotNull { (k, v) ->
+            if (k.name.startsWith(PANEL_THRESHOLD_PREFIX) && v is Float) k.name.removePrefix(PANEL_THRESHOLD_PREFIX) to v else null
+        }.toMap()
+    }
+
+    /** Null puts the model back on its default threshold. */
+    suspend fun setPanelThreshold(modelId: String, threshold: Float?) = store.edit { p ->
+        val key = floatPreferencesKey("$PANEL_THRESHOLD_PREFIX$modelId")
+        if (threshold == null) p.remove(key) else p[key] = threshold
+    }
+
+    /** Models the user added from a URL. */
+    val customPanelModels: Flow<List<PanelModel>> = store.data.map { p ->
+        p[CUSTOM_PANEL_MODELS]?.let { runCatching { panelJson.decodeFromString<List<PanelModel>>(it) }.getOrNull() } ?: emptyList()
+    }
+    suspend fun setCustomPanelModels(models: List<PanelModel>) = store.edit { p ->
+        if (models.isEmpty()) p.remove(CUSTOM_PANEL_MODELS) else p[CUSTOM_PANEL_MODELS] = panelJson.encodeToString(models)
+    }
 
     suspend fun speedFor(bookId: Long): Float = store.data.first().let { p ->
         (p[doublePreferencesKey("speed_$bookId")] ?: p[DEFAULT_SPEED] ?: 1.0).toFloat()
@@ -290,6 +330,11 @@ class Settings internal constructor(private val context: Context, private val ci
         val HOME_UP_NEXT = booleanPreferencesKey("home_up_next")
         val HOME_RECENTLY_FINISHED = booleanPreferencesKey("home_recently_finished")
         val PENDING_SESSIONS = stringPreferencesKey("pending_sessions")
+        val ACTIVE_PANEL_MODEL = stringPreferencesKey("panel_model")
+        val PANEL_OUTLINES = booleanPreferencesKey("panel_outlines")
+        val CUSTOM_PANEL_MODELS = stringPreferencesKey("panel_custom_models")
+        private const val PANEL_THRESHOLD_PREFIX = "panel_threshold_"
+        private val panelJson = Json { ignoreUnknownKeys = true }
     }
 }
 

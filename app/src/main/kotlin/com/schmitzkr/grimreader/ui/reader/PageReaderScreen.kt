@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -54,10 +55,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -67,10 +70,15 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -96,6 +104,18 @@ import com.schmitzkr.grimreader.data.BooksRepository
 import com.schmitzkr.grimreader.data.ComicFit
 import com.schmitzkr.grimreader.data.ComicOptionLevel
 import com.schmitzkr.grimreader.data.ComicOptions
+import com.schmitzkr.grimreader.data.panels.PanelDetector
+import com.schmitzkr.grimreader.data.panels.PanelModelStore
+import com.schmitzkr.grimreader.core.panels.PageDetection
+import com.schmitzkr.grimreader.core.panels.PanelBox
+import com.schmitzkr.grimreader.core.panels.PanelModel
+import com.schmitzkr.grimreader.core.panels.PanelPosition
+import com.schmitzkr.grimreader.core.panels.WHOLE_PAGE_COVERAGE
+import com.schmitzkr.grimreader.core.panels.coverage
+import com.schmitzkr.grimreader.core.panels.panelStep
+import com.schmitzkr.grimreader.core.panels.panelView
+import com.schmitzkr.grimreader.core.panels.readingOrder
+import com.schmitzkr.grimreader.core.panels.selectPanels
 import com.schmitzkr.grimreader.data.comicSeriesKey
 import com.schmitzkr.grimreader.data.DownloadManager
 import com.schmitzkr.grimreader.data.ProgressLoad
@@ -119,6 +139,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,6 +170,14 @@ data class ReaderUiState(
     val fit: ComicFit = ComicFit.SCREEN,
     /** Comics only: cut each page's plain border away so the art fills more of the screen. */
     val trim: Boolean = false,
+    /** Comics only, paged: zoom from panel to panel (with a downloaded model; see [panelModel]). */
+    val panels: Boolean = false,
+    /** The panel-detection model in use; null when none is downloaded and chosen. */
+    val panelModel: PanelModel? = null,
+    /** Panels found so far, by page index, in reading order. */
+    val pagePanels: Map<Int, PagePanels> = emptyMap(),
+    /** A testing aid: outline the panels found over each page. */
+    val panelOutlines: Boolean = false,
     /** Comics only: the book's series, when it has one, for the sheet's "Remember for" choice. */
     val seriesName: String? = null,
     /** Comics only: whether the options above are kept for the whole series rather than this book. */
@@ -160,6 +189,17 @@ data class ReaderUiState(
     val night: Boolean = false,
     val exiting: Boolean = false,
     val syncError: String? = null,
+)
+
+/** What panel-by-panel reading uses on one page. */
+data class PagePanels(
+    /** In reading order; empty when none were found or detection failed. */
+    val panels: List<PanelBox>,
+    /** Whether to show the whole page after the last panel (the panels leave much of it out). */
+    val wholePageAfter: Boolean,
+    /** How long the model took on the page; 0 when it failed. */
+    val millis: Long = 0,
+    val failed: Boolean = false,
 )
 
 /**
@@ -176,6 +216,8 @@ class PageReaderViewModel @Inject constructor(
     private val sessions: SessionRepository,
     private val downloads: DownloadManager,
     private val context: android.content.Context,
+    private val panelModels: PanelModelStore,
+    private val detector: PanelDetector,
 ) : ViewModel() {
     val state = MutableStateFlow(ReaderUiState())
     val keepScreenOn = settings.keepScreenOn
@@ -190,6 +232,31 @@ class PageReaderViewModel @Inject constructor(
     private var remoteProgressJob: Job? = null
     private var openedIndex = 0
     private var pageRatiosJob: Job? = null
+    /** What the model found on each page, before threshold and order; cleared when the model changes. */
+    private val detections = HashMap<Int, PageDetection>()
+    private val detectionFailed = HashSet<Int>()
+    private val detecting = HashMap<Int, Job>()
+    private var serverKey = ""
+    private var panelThreshold = 0.4f
+
+    init {
+        viewModelScope.launch {
+            combine(panelModels.active, panelModels.thresholds, settings.panelOutlines) { m, t, o -> Triple(m, t, o) }
+                .collect { (model, thresholds, outlines) ->
+                    val changed = model?.id != state.value.panelModel?.id
+                    panelThreshold = model?.let { thresholds[it.id] } ?: 0.4f
+                    if (changed) {
+                        detecting.values.forEach { it.cancel() }
+                        detecting.clear()
+                        detections.clear()
+                        detectionFailed.clear()
+                    }
+                    state.update { it.copy(panelModel = model, panelOutlines = outlines) }
+                    refreshPanels()
+                    if (changed) requestPanelsAround(state.value.index)
+                }
+        }
+    }
 
     private var fromStart = false
 
@@ -230,6 +297,8 @@ class PageReaderViewModel @Inject constructor(
             val webtoon = options?.webtoon ?: false
             val fit = options?.fit ?: ComicFit.SCREEN
             val trim = options?.trim ?: false
+            val panels = options?.panels ?: false
+            serverKey = settings.serverUrlNow().orEmpty()
             val seriesName = book.seriesName?.trim()?.takeIf { seriesKey != null }
             val perSeries = options?.perSeries ?: false
             val night = settings.readerNight()
@@ -270,7 +339,7 @@ class PageReaderViewModel @Inject constructor(
                 onError = { e -> state.update { it.copy(syncError = friendlyError(e)) } },
             )
             state.update {
-                it.copy(loading = false, title = book.title, source = source, initialIndex = initial, index = initial, rtl = rtl, webtoon = webtoon, fit = fit, trim = trim, seriesName = seriesName, optionsPerSeries = perSeries, night = night)
+                it.copy(loading = false, title = book.title, source = source, initialIndex = initial, index = initial, rtl = rtl, webtoon = webtoon, fit = fit, trim = trim, panels = panels, seriesName = seriesName, optionsPerSeries = perSeries, night = night)
             }
             if (pendingRemote != null) {
                 remoteProgressJob = viewModelScope.launch {
@@ -295,6 +364,7 @@ class PageReaderViewModel @Inject constructor(
                 }
             }
             foreground()
+            requestPanelsAround(initial)
             pageRatiosJob?.cancel()
             pageRatiosJob = null
             if (webtoon) loadPageRatios()
@@ -369,6 +439,50 @@ class PageReaderViewModel @Inject constructor(
         state.update { it.copy(index = index) }
         val isUserMove = index != openedIndex
         if (syncGate.onPositionChanged(index, isUserMove)) saver?.pageChanged(index)
+        requestPanelsAround(index)
+    }
+
+    // ── Panels ────────────────────────────────────────────────────────────
+
+    /** Detects the page on screen and the next, so turning on finds its panels ready. */
+    private fun requestPanelsAround(index: Int) {
+        requestPanels(index)
+        requestPanels(index + 1)
+    }
+
+    private fun requestPanels(index: Int) {
+        val s = state.value
+        if (!s.panels || s.webtoon) return
+        val model = s.panelModel ?: return
+        val urls = (s.source as? PageSource.Comic)?.urls ?: return
+        if (index !in urls.indices || detections.containsKey(index) || index in detectionFailed) return
+        if (detecting[index]?.isActive == true) return
+        val pageKey = "$serverKey|$bookId|${pageNumbers.getOrElse(index) { index + 1 }}"
+        detecting[index] = viewModelScope.launch {
+            try {
+                detections[index] = detector.detect(model, panelModels.fileFor(model.id), pageKey, urls[index])
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // No panels then: the page turns as in the paged reader.
+                android.util.Log.w("PanelReader", "Panel detection failed on page ${index + 1}", e)
+                detectionFailed += index
+            }
+            refreshPanels()
+        }
+    }
+
+    /** Applies the threshold and reading order to what was detected. Cheap: runs no model. */
+    private fun refreshPanels() {
+        val rtl = state.value.rtl
+        val out = HashMap<Int, PagePanels>()
+        for ((i, d) in detections) {
+            val panels = readingOrder(selectPanels(d.candidates, panelThreshold), rtl)
+            val cover = coverage(panels, d.content ?: PanelBox(0f, 0f, 1f, 1f))
+            out[i] = PagePanels(panels, wholePageAfter = cover < WHOLE_PAGE_COVERAGE, millis = d.millis)
+        }
+        for (i in detectionFailed) out[i] = PagePanels(emptyList(), wholePageAfter = false, failed = true)
+        state.update { it.copy(pagePanels = out) }
     }
 
     // ── Reading sessions: the screen is visible, or it is not ─────────────
@@ -394,13 +508,18 @@ class PageReaderViewModel @Inject constructor(
 
     fun setRtl(rtl: Boolean) = viewModelScope.launch {
         state.update { it.copy(rtl = rtl) }
+        refreshPanels()
         settings.setComicOptions(bookId, seriesKey, state.value.optionsPerSeries, ComicOptionLevel(rtl = rtl))
     }
 
-    fun setWebtoon(webtoon: Boolean) = viewModelScope.launch {
-        state.update { it.copy(webtoon = webtoon) }
+    /** Pages, Panels or Webtoon: one of [READING_MODES], by index. */
+    fun setReadingMode(mode: Int) = viewModelScope.launch {
+        val webtoon = mode == 2
+        val panels = mode == 1
+        state.update { it.copy(webtoon = webtoon, panels = panels) }
         if (webtoon) loadPageRatios()
-        settings.setComicOptions(bookId, seriesKey, state.value.optionsPerSeries, ComicOptionLevel(webtoon = webtoon))
+        if (panels) requestPanelsAround(state.value.index)
+        settings.setComicOptions(bookId, seriesKey, state.value.optionsPerSeries, ComicOptionLevel(webtoon = webtoon, panels = panels))
     }
 
     fun setTrim(trim: Boolean) = viewModelScope.launch {
@@ -419,7 +538,7 @@ class PageReaderViewModel @Inject constructor(
         val s = state.value
         if (s.optionsPerSeries == perSeries) return@launch
         state.update { it.copy(optionsPerSeries = perSeries) }
-        val current = ComicOptions(rtl = s.rtl, webtoon = s.webtoon, fit = s.fit, trim = s.trim, perSeries = perSeries)
+        val current = ComicOptions(rtl = s.rtl, webtoon = s.webtoon, fit = s.fit, trim = s.trim, panels = s.panels, perSeries = perSeries)
         settings.keepComicOptions(bookId, series, perSeries, current)
     }
 
@@ -448,6 +567,8 @@ class PageReaderViewModel @Inject constructor(
 
     override fun onCleared() {
         pdf?.close()
+        // A model holds a few hundred MB once loaded: let it go with the reader.
+        detector.releaseSoon()
     }
 }
 
@@ -460,6 +581,8 @@ fun PageReaderScreen(
     fromStart: Boolean = false,
     /** Opens another comic in place of this one, for the series buttons; at its first page with `fromStart`. */
     onOpenComic: (id: Long, fromStart: Boolean) -> Unit = { _, _ -> },
+    /** Opens Settings → Panel detection, from the options sheet. */
+    onOpenPanelModels: () -> Unit = {},
     vm: PageReaderViewModel = hiltViewModel(key = "reader-${format.name}-$bookId"),
 ) {
     LaunchedEffect(bookId, format) { vm.start(bookId, format, fromStart) }
@@ -555,10 +678,29 @@ fun PageReaderScreen(
                 // Each composed page's zoom and position, so a tap or volume key can first
                 // move on through a page larger than the screen before turning it.
                 val pageStates = remember { HashMap<Int, PageZoomState>() }
+                // Panels mode: a comic page, a model to find its panels, and never trimmed --
+                // the panels are found on the page as it comes, so it is shown as it comes.
+                val panelMode = state.panels && source is PageSource.Comic && state.panelModel != null
+                // Where panel-by-panel reading stands on each composed page.
+                val panelNavs = remember { HashMap<Int, PanelNav>() }
                 fun turn(forward: Boolean) {
                     scope.launch {
-                        if (pageStates[pager.currentPage]?.step(forward) == true) return@launch
-                        val target = if (forward) pager.currentPage + 1 else pager.currentPage - 1
+                        val current = pager.currentPage
+                        val zoom = pageStates[current]
+                        if (panelMode) {
+                            // Panel by panel, even while zoomed into one; past the last, the page turns.
+                            val nav = panelNavs[current]
+                            val found = vm.state.value.pagePanels[current]
+                            if (zoom != null && nav != null && found != null && zoom.image != null) {
+                                val next = panelStep(nav.position, found.panels.size, found.wholePageAfter, forward)
+                                if (next != null) {
+                                    nav.position = next
+                                    zoom.glideTo(next, found.panels)
+                                    return@launch
+                                }
+                            }
+                        } else if (zoom?.step(forward) == true) return@launch
+                        val target = if (forward) current + 1 else current - 1
                         pager.animateScrollToPage(target.coerceIn(0, source.count - 1))
                     }
                 }
@@ -582,12 +724,41 @@ fun PageReaderScreen(
                     beyondViewportPageCount = 1,
                     modifier = Modifier.fillMaxSize(),
                 ) { index ->
-                    // Fit applies to comics; a PDF page is always fitted to the screen.
-                    val fit = if (source is PageSource.Comic) state.fit else ComicFit.SCREEN
+                    // Fit applies to comics; a PDF page is always fitted to the screen, and so is
+                    // a page read panel by panel, whose panels are framed from the whole page.
+                    val fit = if (source is PageSource.Comic && !panelMode) state.fit else ComicFit.SCREEN
                     val zoomState = remember(fit, state.rtl) { PageZoomState(fit, state.rtl, atEnd = index < pager.currentPage) }
                     androidx.compose.runtime.DisposableEffect(zoomState, index) {
                         pageStates[index] = zoomState
                         onDispose { if (pageStates[index] === zoomState) pageStates.remove(index) }
+                    }
+                    val nav = remember(zoomState) { PanelNav() }
+                    androidx.compose.runtime.DisposableEffect(nav, index) {
+                        panelNavs[index] = nav
+                        onDispose { if (panelNavs[index] === nav) panelNavs.remove(index) }
+                    }
+                    val isCurrent = pager.currentPage == index
+                    val before = index < pager.currentPage
+                    val found = if (panelMode) state.pagePanels[index] else null
+                    LaunchedEffect(panelMode, isCurrent, before, found, zoomState.image) {
+                        if (!panelMode) return@LaunchedEffect
+                        if (!isCurrent) {
+                            // Waiting beside the current page at 1×: reached going forward it starts
+                            // at its first panel, going back at the whole page after its last.
+                            nav.position = if (before) PanelPosition.End else PanelPosition.Start
+                            nav.arrivedForward = !before
+                            nav.movesAtArrival = zoomState.userMoves
+                            return@LaunchedEffect
+                        }
+                        // Arrived going forward: on to the first panel once the panels and the page are
+                        // known, unless the reader has moved the page themselves in the meantime.
+                        val panels = found?.panels.orEmpty()
+                        if (panels.isNotEmpty() && zoomState.image != null && nav.position == PanelPosition.Start &&
+                            nav.arrivedForward && zoomState.userMoves == nav.movesAtArrival
+                        ) {
+                            nav.position = PanelPosition.Panel(0)
+                            zoomState.glideTo(nav.position, panels)
+                        }
                     }
                     ZoomableBox(
                         // Edges turn the page (left back, right forward), first moving
@@ -596,7 +767,7 @@ fun PageReaderScreen(
                         // Disabled while zoomed in, same as the pager's own swipe-to-turn.
                         onTap = { x ->
                             when {
-                                zoomed -> chrome = !chrome
+                                zoomed && !panelMode -> chrome = !chrome
                                 x < 0.3f -> turn(forward = false)
                                 x > 0.7f -> turn(forward = true)
                                 else -> chrome = !chrome
@@ -606,13 +777,16 @@ fun PageReaderScreen(
                         // A page that stops being current is held back at 1× by the box
                         // itself, so a zoomed page jumped away from (slider) reopens at fit,
                         // and waits at the side the reader will arrive from.
-                        current = pager.currentPage == index,
-                        before = index < pager.currentPage,
+                        current = isCurrent,
+                        before = before,
                         state = zoomState,
                     ) {
                         when (source) {
-                            is PageSource.Comic -> ComicPage(source.urls[index], index, zoomState, state.trim)
+                            is PageSource.Comic -> ComicPage(source.urls[index], index, zoomState, state.trim && !panelMode, reportSize = panelMode)
                             is PageSource.Pdf -> PdfPage(source.pages, index, night = state.night)
+                        }
+                        if (panelMode && state.panelOutlines) {
+                            PanelOutlines(found, state.panelModel?.name.orEmpty(), zoomState)
                         }
                     }
                 }
@@ -708,16 +882,30 @@ fun PageReaderScreen(
         }
         if (options && format == PageFormat.CBX) {
             ComicOptionsSheet(onDismiss = { options = false }) {
-                OptionChoices("Reading mode", listOf("Pages", "Webtoon"), selected = if (state.webtoon) 1 else 0) { vm.setWebtoon(it == 1) }
+                OptionChoices(
+                    "Reading mode",
+                    READING_MODES,
+                    selected = if (state.webtoon) 2 else if (state.panels) 1 else 0,
+                    note = if (state.panels) {
+                        state.panelModel?.let { "Zooms from panel to panel with ${it.name}." }
+                            ?: "Panels needs a panel-detection model. Until one is downloaded, pages turn as usual."
+                    } else null,
+                ) { vm.setReadingMode(it) }
+                if (state.panels && state.panelModel == null) {
+                    TextButton(onClick = { options = false; onOpenPanelModels() }) { Text("Panel detection settings") }
+                }
                 // Direction means nothing to a strip read top to bottom.
                 if (!state.webtoon) {
                     OptionChoices("Direction", listOf("Left to right", "Right to left"), selected = if (state.rtl) 1 else 0) { vm.setRtl(it == 1) }
-                    // A strip is always as wide as the screen.
-                    OptionChoices("Fit", listOf("Screen", "Width", "Height", "Original"), selected = state.fit.ordinal) {
-                        vm.setFit(ComicFit.entries[it])
+                    // A strip is always as wide as the screen; panels are framed from the whole page.
+                    if (!state.panels) {
+                        OptionChoices("Fit", listOf("Screen", "Width", "Height", "Original"), selected = state.fit.ordinal) {
+                            vm.setFit(ComicFit.entries[it])
+                        }
                     }
                 }
-                OptionSwitch(
+                // Panels are found on the page as it comes, so it is never trimmed in Panels mode.
+                if (!state.panels) OptionSwitch(
                     "Trim margins",
                     checked = state.trim,
                     // In a strip only the sides go: the space between strip pages is the artist's.
@@ -742,6 +930,66 @@ fun PageReaderScreen(
         state.syncError?.let {
             MessageSnackbar("Could not sync reading progress: $it", onDismiss = vm::clearSyncError, modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp))
         }
+    }
+}
+
+/** The reading modes of the options sheet, in the order [PageReaderViewModel.setReadingMode] numbers them. */
+private val READING_MODES = listOf("Pages", "Panels", "Webtoon")
+
+/** Where panel-by-panel reading stands on one page, and how the page was reached. */
+private class PanelNav {
+    var position: PanelPosition = PanelPosition.Start
+    /** Reached going forward (or opened on), so it moves on to its first panel once its panels are known. */
+    var arrivedForward = true
+    /** [PageZoomState.userMoves] when the page was reached: a later count means the reader has moved it. */
+    var movesAtArrival = 0
+}
+
+/** Glides to [position]'s panel, or back to the whole page at 1×. */
+private suspend fun PageZoomState.glideTo(position: PanelPosition, panels: List<PanelBox>) {
+    val panel = (position as? PanelPosition.Panel)?.let { panels.getOrNull(it.index) }
+    if (panel == null) {
+        glideTo(1f, Offset.Zero)
+        return
+    }
+    val c = content
+    val v = panelView(panel, c.width.toFloat(), c.height.toFloat(), box.width.toFloat(), box.height.toFloat())
+    glideTo(v.scale, Offset(v.offsetX, v.offsetY))
+}
+
+private val OUTLINE = Color(0xFFFF2D55)
+
+/**
+ * The testing overlay of Panels mode: each panel found, numbered in reading
+ * order, and which model found them and how long it took. Drawn inside the
+ * page's zoom, so it stays on the panels as they are framed.
+ */
+@Composable
+private fun PanelOutlines(found: PagePanels?, model: String, zoom: PageZoomState) {
+    val measurer = rememberTextMeasurer()
+    val label = when {
+        found == null -> "$model · detecting…"
+        found.failed -> "$model · detection failed"
+        else -> "$model · ${found.millis} ms · ${found.panels.size} panels" + if (found.wholePageAfter) " + whole page" else ""
+    }
+    val numberStyle = TextStyle(color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+    val labelStyle = TextStyle(color = Color.White, fontSize = 12.sp)
+    Canvas(Modifier.fillMaxSize()) {
+        val c = zoom.content
+        val left = (size.width - c.width) / 2f
+        val top = (size.height - c.height) / 2f
+        val pad = 4.dp.toPx()
+        found?.panels?.forEachIndexed { i, p ->
+            val corner = Offset(left + p.x0 * c.width, top + p.y0 * c.height)
+            drawRect(OUTLINE, corner, Size(p.width * c.width, p.height * c.height), style = Stroke(3.dp.toPx()))
+            val number = measurer.measure("${i + 1}", numberStyle)
+            drawRect(OUTLINE, corner, Size(number.size.width + 2 * pad, number.size.height.toFloat()))
+            drawText(number, topLeft = corner + Offset(pad, 0f))
+        }
+        val text = measurer.measure(label, labelStyle)
+        val at = Offset(left, top + c.height - text.size.height - 2 * pad)
+        drawRect(Color.Black.copy(alpha = 0.6f), at, Size(text.size.width + 2 * pad, text.size.height + 2 * pad))
+        drawText(text, topLeft = at + Offset(pad, pad))
     }
 }
 
@@ -770,7 +1018,7 @@ private val PREVIEW_GAP = 12.dp
  * which may be larger than the screen; the box clips and pans it.
  */
 @Composable
-private fun ComicPage(url: String, index: Int, zoom: PageZoomState, trim: Boolean) {
+private fun ComicPage(url: String, index: Int, zoom: PageZoomState, trim: Boolean, reportSize: Boolean = false) {
     val context = LocalPlatformContext.current
     if (zoom.fit == ComicFit.SCREEN) {
         // With trim the plain border is cut as the page decodes (see MarginTrim); the
@@ -783,7 +1031,17 @@ private fun ComicPage(url: String, index: Int, zoom: PageZoomState, trim: Boolea
                 .transformations(TrimMarginsTransformation.All)
                 .build()
         }
-        AsyncImage(model = model, contentDescription = "Page ${index + 1}", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+        AsyncImage(
+            model = model,
+            contentDescription = "Page ${index + 1}",
+            contentScale = ContentScale.Fit,
+            // Panel reading frames panels on the page as laid out, so it needs the page's real size.
+            onSuccess = if (reportSize) { s ->
+                val img = s.result.image
+                if (img.width > 0 && img.height > 0) zoom.onImage(IntSize(img.width, img.height))
+            } else null,
+            modifier = Modifier.fillMaxSize(),
+        )
         return
     }
     val box = zoom.box

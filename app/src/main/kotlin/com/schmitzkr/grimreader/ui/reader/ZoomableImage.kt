@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -76,6 +77,9 @@ class PageZoomState(
     /** The page's decoded size, once loaded; until then it is laid out to the box. */
     var image by mutableStateOf<IntSize?>(null)
         private set
+    /** Counts the reader's own pinches, pans and double taps, so a later automatic move can see it was touched. */
+    var userMoves by mutableIntStateOf(0)
+        private set
     private var pending: Boolean? = atEnd
     /** The step under way, and where it is heading. */
     private var stepping: Job? = null
@@ -87,17 +91,52 @@ class PageZoomState(
     fun maxX(s: Float = scale): Float = max(0f, (content.width * s - box.width) / 2f)
     fun maxY(s: Float = scale): Float = max(0f, (content.height * s - box.height) / 2f)
 
+    /**
+     * How far past [maxX]/[maxY] the page may sit: a panel glided to the
+     * centre of the screen ([glideTo]) can leave the page's edge inside it,
+     * and a pinch or pan from there must not snap the page back. Gone once
+     * the page is placed again.
+     */
+    private var beyond = Offset.Zero
+
     /** Larger than the box on some axis at the current scale, so a drag pans it. */
     val overflows: Boolean get() = maxX() > 0.5f || maxY() > 0.5f
 
-    fun clamp(o: Offset, s: Float = scale): Offset =
-        Offset(o.x.coerceIn(-maxX(s), maxX(s)), o.y.coerceIn(-maxY(s), maxY(s)))
+    fun clamp(o: Offset, s: Float = scale): Offset {
+        val mx = maxX(s) + beyond.x
+        val my = maxY(s) + beyond.y
+        return Offset(o.x.coerceIn(-mx, mx), o.y.coerceIn(-my, my))
+    }
 
     /** Moves the page by hand; a step still under way gives way to it. */
     fun set(s: Float, o: Offset) {
         stopStep()
+        userMoves++
         scale = s
         offset = clamp(o, s)
+    }
+
+    /**
+     * Glides to [s] and [o] together (the panel-by-panel move), replacing a
+     * step or glide still under way, as [step] does.
+     */
+    suspend fun glideTo(s: Float, o: Offset) {
+        stopStep()
+        beyond = Offset(max(0f, abs(o.x) - maxX(s)), max(0f, abs(o.y) - maxY(s)))
+        coroutineScope {
+            val job = coroutineContext.job
+            stepping = job
+            val fromScale = scale
+            val fromOffset = offset
+            try {
+                animate(0f, 1f) { t, _ ->
+                    scale = fromScale + (s - fromScale) * t
+                    offset = fromOffset + (o - fromOffset) * t
+                }
+            } finally {
+                if (stepping === job) stepping = null
+            }
+        }
     }
 
     fun onBox(size: IntSize) {
@@ -114,6 +153,7 @@ class PageZoomState(
 
     /** Back to 1×, at the page's start, or its end when arriving from the page after. */
     fun place(atEnd: Boolean) {
+        beyond = Offset.Zero
         scale = 1f
         offset = Offset.Zero
         pending = atEnd

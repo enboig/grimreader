@@ -149,7 +149,12 @@ class SettingsViewModel @Inject constructor(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: SettingsViewModel = hiltViewModel()) {
+fun SettingsScreen(
+    onOpenStats: () -> Unit,
+    onOpenDownloads: () -> Unit,
+    onOpenPanelModels: () -> Unit = {},
+    vm: SettingsViewModel = hiltViewModel(),
+) {
     val user by vm.user.collectAsStateWithLifecycle()
     val online by vm.online.collectAsStateWithLifecycle()
     val serverUrl by vm.serverUrl.collectAsStateWithLifecycle()
@@ -313,6 +318,13 @@ fun SettingsScreen(onOpenStats: () -> Unit, onOpenDownloads: () -> Unit, vm: Set
                         keepScreenOn, vm::setKeepScreenOn,
                     )
                 }
+            }
+        }
+
+        item { SectionLabel("Comics", Modifier.padding(0.dp)) }
+        item {
+            GrimCard(Modifier.fillMaxWidth()) {
+                Item("Panel detection", "Models for reading comics panel by panel (experimental)", onOpenPanelModels)
             }
         }
 
