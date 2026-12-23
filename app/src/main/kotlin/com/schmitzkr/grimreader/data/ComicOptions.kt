@@ -23,6 +23,8 @@ data class ComicOptions(
     val fit: ComicFit = ComicFit.SCREEN,
     /** Cut each page's plain white or black border away. */
     val trim: Boolean = false,
+    /** Paged, but zooming from panel to panel; never together with [webtoon]. */
+    val panels: Boolean = false,
     /** Whether these are kept for the book's whole series rather than the book alone. */
     val perSeries: Boolean = false,
 )
@@ -33,8 +35,9 @@ data class ComicOptionLevel(
     val webtoon: Boolean? = null,
     val fit: ComicFit? = null,
     val trim: Boolean? = null,
+    val panels: Boolean? = null,
 ) {
-    val isEmpty: Boolean get() = rtl == null && webtoon == null && fit == null && trim == null
+    val isEmpty: Boolean get() = rtl == null && webtoon == null && fit == null && trim == null && panels == null
 }
 
 /**
@@ -58,5 +61,7 @@ fun resolveComicOptions(book: ComicOptionLevel, series: ComicOptionLevel?): Comi
     webtoon = book.webtoon ?: series?.webtoon ?: false,
     fit = book.fit ?: series?.fit ?: ComicFit.SCREEN,
     trim = book.trim ?: series?.trim ?: false,
+    // A book in webtoon mode is never in panels mode too, whichever level set which.
+    panels = (book.panels ?: series?.panels ?: false) && !(book.webtoon ?: series?.webtoon ?: false),
     perSeries = series != null && book.isEmpty,
 )
