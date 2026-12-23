@@ -14,6 +14,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -76,6 +77,9 @@ class PageZoomState(
     /** The page's decoded size, once loaded; until then it is laid out to the box. */
     var image by mutableStateOf<IntSize?>(null)
         private set
+    /** Counts the reader's own pinches, pans and double taps, so a later automatic move can see it was touched. */
+    var userMoves by mutableIntStateOf(0)
+        private set
     private var pending: Boolean? = atEnd
     /** The step under way, and where it is heading. */
     private var stepping: Job? = null
@@ -96,8 +100,31 @@ class PageZoomState(
     /** Moves the page by hand; a step still under way gives way to it. */
     fun set(s: Float, o: Offset) {
         stopStep()
+        userMoves++
         scale = s
         offset = clamp(o, s)
+    }
+
+    /**
+     * Glides to [s] and [o] together (the panel-by-panel move), replacing a
+     * step or glide still under way, as [step] does.
+     */
+    suspend fun glideTo(s: Float, o: Offset) {
+        stopStep()
+        coroutineScope {
+            val job = coroutineContext.job
+            stepping = job
+            val fromScale = scale
+            val fromOffset = offset
+            try {
+                animate(0f, 1f) { t, _ ->
+                    scale = fromScale + (s - fromScale) * t
+                    offset = fromOffset + (o - fromOffset) * t
+                }
+            } finally {
+                if (stepping === job) stepping = null
+            }
+        }
     }
 
     fun onBox(size: IntSize) {

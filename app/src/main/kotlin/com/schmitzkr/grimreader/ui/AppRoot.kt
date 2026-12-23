@@ -67,6 +67,7 @@ import com.schmitzkr.grimreader.ui.library.LibraryScreen
 import com.schmitzkr.grimreader.ui.onboarding.ServerUrlScreen
 import com.schmitzkr.grimreader.ui.player.MiniPlayer
 import com.schmitzkr.grimreader.ui.player.PlayerScreen
+import com.schmitzkr.grimreader.ui.settings.PanelModelsScreen
 import com.schmitzkr.grimreader.ui.settings.SettingsScreen
 import com.schmitzkr.grimreader.ui.stats.StatsScreen
 import com.schmitzkr.grimreader.ui.downloads.DownloadsScreen
@@ -108,6 +109,7 @@ object Routes {
     fun magicShelf(id: Long) = "magic/$id"
 
     const val STATS = "stats"
+    const val PANEL_MODELS = "settings/panel-models"
     const val DOWNLOADS = "downloads"
     const val EPUB = "epub/{id}?file={file}"
     fun epub(id: Long, fileId: Long? = null) = "epub/$id" + (fileId?.let { "?file=$it" } ?: "")
@@ -252,8 +254,10 @@ private fun MainShell(vm: RootViewModel) {
                 SettingsScreen(
                     onOpenStats = { nav.navigate(Routes.STATS) },
                     onOpenDownloads = { if (showDownloadsTab) nav.navigateToTab(Routes.DOWNLOADS) else nav.navigate(Routes.DOWNLOADS) },
+                    onOpenPanelModels = { nav.navigate(Routes.PANEL_MODELS) },
                 )
             }
+            composable(Routes.PANEL_MODELS) { PanelModelsScreen(onBack = { nav.popBackStack() }) }
             composable(Routes.DOWNLOADS) {
                 DownloadsScreen(
                     onBack = if (showDownloadsTab) null else ({ nav.popBackStack() }),
@@ -314,6 +318,7 @@ private fun MainShell(vm: RootViewModel) {
                     format = format,
                     fromStart = entry.arguments!!.getBoolean("start"),
                     onBack = { nav.popBackStack() },
+                    onOpenPanelModels = { nav.navigate(Routes.PANEL_MODELS) },
                     // The next or previous comic in the series takes this reader's place,
                     // so back still leads to wherever the first one was opened from.
                     onOpenComic = { id, fromStart ->
