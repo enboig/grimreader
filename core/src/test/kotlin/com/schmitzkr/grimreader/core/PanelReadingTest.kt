@@ -111,12 +111,15 @@ class PanelReadingTest {
         assertEquals(6f, panelView(PanelBox(0.5f, 0.5f, 0.51f, 0.51f), 1000f, 1000f, 1000f, 1000f).scale, 0f)
     }
 
-    @Test fun `a panel at the page's edge is not moved past it`() {
+    @Test fun `a panel at the page's edge is still centred on the screen`() {
         // A page letterboxed in a wide screen: 500 × 1000 inside 1000 × 1000, so it starts 250 from the left.
         val v = panelView(PanelBox(0f, 0f, 1f, 0.25f), 500f, 1000f, 1000f, 1000f, pad = 0f)
         assertEquals(2f, v.scale, 1e-4f)
-        // Centring the strip would move the page down by 750; at 2× it can move only (2000 − 1000) / 2.
-        assertEquals(500f, v.offsetY, 1e-3f)
+        // The strip's centre (125) is 375 above the screen's; at 2× the page moves down 750,
+        // past the 500 that would keep its top edge at the screen's.
+        assertEquals(750f, v.offsetY, 1e-3f)
         assertEquals(0f, v.offsetX, 1e-3f)
+        // The bottom strip, the same way up.
+        assertEquals(-750f, panelView(PanelBox(0f, 0.75f, 1f, 1f), 500f, 1000f, 1000f, 1000f, pad = 0f).offsetY, 1e-3f)
     }
 }

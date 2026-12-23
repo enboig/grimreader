@@ -127,7 +127,9 @@ data class PanelView(val scale: Float, val offsetX: Float, val offsetY: Float)
  * Frames [panel] (normalized to the page) in a [boxW] × [boxH] screen
  * where the page is laid out at [contentW] × [contentH], centred. The scale
  * fits the panel plus [pad] of margin, within 1–[maxScale]; the offset
- * centres it, then is held where the page would leave the screen's edge.
+ * centres it on the screen, even when that moves the page's edge inside
+ * the screen (a panel at the top or bottom of the page), so every panel is
+ * read in the same place.
  */
 fun panelView(
     panel: PanelBox,
@@ -147,7 +149,6 @@ fun panelView(
     val s = min(boxW / (rw * (1 + pad)), boxH / (rh * (1 + pad))).coerceIn(1f, maxScale)
     val dx = -((rx0 + rw / 2) - boxW / 2) * s
     val dy = -((ry0 + rh / 2) - boxH / 2) * s
-    val mx = max(0f, (contentW * s - boxW) / 2)
-    val my = max(0f, (contentH * s - boxH) / 2)
-    return PanelView(s, dx.coerceIn(-mx, mx), dy.coerceIn(-my, my))
+    // Subtracted from 0f rather than negated: -0f would not equal 0f.
+    return PanelView(s, 0f + dx, 0f + dy)
 }

@@ -91,11 +91,22 @@ class PageZoomState(
     fun maxX(s: Float = scale): Float = max(0f, (content.width * s - box.width) / 2f)
     fun maxY(s: Float = scale): Float = max(0f, (content.height * s - box.height) / 2f)
 
+    /**
+     * How far past [maxX]/[maxY] the page may sit: a panel glided to the
+     * centre of the screen ([glideTo]) can leave the page's edge inside it,
+     * and a pinch or pan from there must not snap the page back. Gone once
+     * the page is placed again.
+     */
+    private var beyond = Offset.Zero
+
     /** Larger than the box on some axis at the current scale, so a drag pans it. */
     val overflows: Boolean get() = maxX() > 0.5f || maxY() > 0.5f
 
-    fun clamp(o: Offset, s: Float = scale): Offset =
-        Offset(o.x.coerceIn(-maxX(s), maxX(s)), o.y.coerceIn(-maxY(s), maxY(s)))
+    fun clamp(o: Offset, s: Float = scale): Offset {
+        val mx = maxX(s) + beyond.x
+        val my = maxY(s) + beyond.y
+        return Offset(o.x.coerceIn(-mx, mx), o.y.coerceIn(-my, my))
+    }
 
     /** Moves the page by hand; a step still under way gives way to it. */
     fun set(s: Float, o: Offset) {
@@ -111,6 +122,7 @@ class PageZoomState(
      */
     suspend fun glideTo(s: Float, o: Offset) {
         stopStep()
+        beyond = Offset(max(0f, abs(o.x) - maxX(s)), max(0f, abs(o.y) - maxY(s)))
         coroutineScope {
             val job = coroutineContext.job
             stepping = job
@@ -141,6 +153,7 @@ class PageZoomState(
 
     /** Back to 1×, at the page's start, or its end when arriving from the page after. */
     fun place(atEnd: Boolean) {
+        beyond = Offset.Zero
         scale = 1f
         offset = Offset.Zero
         pending = atEnd
